@@ -878,12 +878,15 @@ describe("Real local TLS proxy E2E suite", () => {
 
   it("chains CONNECT tunnels through a configured upstreamProxy", async () => {
     const upstreamProxyConnects = [];
+    const upstreamProxySockets = new Set();
     // Local mock upstream HTTP proxy that tunnels CONNECT example.com:443 -> mockExamplePort
     const mockUpstreamProxy = http.createServer((req, res) => {
       res.writeHead(405);
       res.end();
     });
     mockUpstreamProxy.on("connect", (req, clientSock, head) => {
+      upstreamProxySockets.add(clientSock);
+      clientSock.on("close", () => upstreamProxySockets.delete(clientSock));
       upstreamProxyConnects.push(req.url);
       const targetSock = net.connect(mockExamplePort, "127.0.0.1", () => {
         clientSock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
@@ -891,6 +894,8 @@ describe("Real local TLS proxy E2E suite", () => {
         clientSock.pipe(targetSock);
         targetSock.pipe(clientSock);
       });
+      upstreamProxySockets.add(targetSock);
+      targetSock.on("close", () => upstreamProxySockets.delete(targetSock));
       targetSock.on("error", () => clientSock.destroy());
       clientSock.on("error", () => targetSock.destroy());
     });
@@ -919,7 +924,7 @@ describe("Real local TLS proxy E2E suite", () => {
       assert.deepEqual(upstreamProxyConnects, ["example.com:443"]);
     } finally {
       await chained.close();
-      await closeServer(mockUpstreamProxy);
+      await closeServer(mockUpstreamProxy, upstreamProxySockets);
     }
   });
 
@@ -1787,8 +1792,12 @@ describe("Real local TLS proxy E2E suite", () => {
     const plainPort = await listenServer(mockPlain);
 
     const routeTarget = (host, port) => {
-      if (host === "example.com" && port === 443) return { host: "127.0.0.1", port: mockExamplePort };
-      if (host === "example.com" && port === 80) return { host: "127.0.0.1", port: plainPort };
+      if ((host === "example.com" || host === "93.184.216.34") && port === 443) {
+        return { host: "127.0.0.1", port: mockExamplePort };
+      }
+      if ((host === "example.com" || host === "93.184.216.34") && port === 80) {
+        return { host: "127.0.0.1", port: plainPort };
+      }
       if (host === "api.anthropic.com" && port === 443) {
         return { host: "127.0.0.1", port: mockAnthropicPort };
       }
@@ -1813,7 +1822,7 @@ describe("Real local TLS proxy E2E suite", () => {
       portOverride: 0,
       hostOptions: {
         magpieUrl: `http://127.0.0.1:${mockMagpiePort}`,
-        upstreamProxy: `socks5://127.0.0.1:${socksNoAuthPort}`,
+        upstreamProxy: `socks5h://127.0.0.1:${socksNoAuthPort}`,
         enabledProviders: {
           claude: true,
           codex: true,
@@ -1822,17 +1831,26 @@ describe("Real local TLS proxy E2E suite", () => {
           grok: true,
         },
       },
+      dnsLookup: (hostname, opts, cb) => {
+        if (hostname === "example.com") {
+          if (opts && opts.all) cb(null, [{ address: "93.184.216.34", family: 4 }]);
+          else cb(null, "93.184.216.34", 4);
+          return;
+        }
+        if (opts && opts.all) cb(null, [{ address: "127.0.0.1", family: 4 }]);
+        else cb(null, "127.0.0.1", 4);
+      },
       upstreamTlsOptions: { rejectUnauthorized: false },
     });
     const instCaPem = await inst.caManager.getCaCertPem();
 
     try {
-      // 1. No-auth socks5:// chaining HTTPS CONNECT (uses ATYP=0x03 remote domain)
+      // 1. No-auth socks5h:// chaining HTTPS CONNECT (uses ATYP=0x03 remote domain)
       const resNoAuth = await httpsViaProxy({
         proxyPort: inst.port,
         host: "example.com",
         method: "GET",
-        reqPath: "/via-socks5-noauth",
+        reqPath: "/via-socks5h-noauth",
         caCert: exampleCert.cert,
       });
       assert.equal(resNoAuth.statusCode, 200);
@@ -1842,7 +1860,25 @@ describe("Real local TLS proxy E2E suite", () => {
       assert.equal(socksNoAuth.requests[0].host, "example.com");
       assert.equal(socksNoAuth.requests[0].port, 443);
 
-      // 1b. MITM-decrypted non-quota HTTPS passthrough (Anthropic & Google SSE) chained via SOCKS5
+      // 1a. No-auth socks5:// also sends ATYP=0x03 DOMAINNAME (avoids GFW DNS poisoning & Clash rule breakage)
+      inst.configStore.update({ upstreamProxy: `socks5://127.0.0.1:${socksNoAuthPort}` });
+      const resSocks5Domain = await httpsViaProxy({
+        proxyPort: inst.port,
+        host: "example.com",
+        method: "GET",
+        reqPath: "/via-socks5-domain",
+        caCert: exampleCert.cert,
+      });
+      assert.equal(resSocks5Domain.statusCode, 200);
+      assert.equal(socksNoAuth.requests.length, 2);
+      assert.equal(socksNoAuth.requests[1].atyp, 0x03);
+      assert.equal(socksNoAuth.requests[1].host, "example.com");
+      assert.equal(socksNoAuth.requests[1].port, 443);
+
+      // Restore socks5h:// for remote-domain MITM passthrough checks
+      inst.configStore.update({ upstreamProxy: `socks5h://127.0.0.1:${socksNoAuthPort}` });
+
+      // 1b. MITM-decrypted non-quota HTTPS passthrough (Anthropic & Google SSE) chained via SOCKS5H
       const chatBody = JSON.stringify({ model: "claude-sonnet", messages: [{ role: "user", content: "socks5" }] });
       const mitmChatViaSocks = await httpsViaProxy({
         proxyPort: inst.port,
@@ -1877,9 +1913,9 @@ describe("Real local TLS proxy E2E suite", () => {
       assert.equal(mitmGoogleViaSocks.statusCode, 200);
       assert.equal(mitmGoogleViaSocks.headers["content-type"], "text/event-stream");
       assert.ok(mitmGoogleViaSocks.body.includes("via-socks5"));
-      assert.equal(socksNoAuth.requests.length, 3);
-      assert.equal(socksNoAuth.requests[1].host, "api.anthropic.com");
-      assert.equal(socksNoAuth.requests[2].host, "cloudcode-pa.googleapis.com");
+      assert.equal(socksNoAuth.requests.length, 4);
+      assert.equal(socksNoAuth.requests[2].host, "api.anthropic.com");
+      assert.equal(socksNoAuth.requests[3].host, "cloudcode-pa.googleapis.com");
 
       // 2. Reject self-loop SOCKS5 and malformed percent-encoded HTTP credentials with 400
       const selfLoopSocks = await localHttpRequest({
@@ -2129,6 +2165,542 @@ describe("Real local TLS proxy E2E suite", () => {
       assert.ok(JSON.parse(failRes.body).error.includes("mock clipboard failure"));
     } finally {
       clipboardShouldFail = false;
+    }
+  });
+
+  it("rolls back candidate listener and preserves old port/state when port persistence fails", async () => {
+    const failDir = path.join(tmpDir, "rebind-fail");
+    fs.mkdirSync(failDir, { recursive: true });
+    const inst = await startServer({
+      configDir: failDir,
+      portOverride: 0,
+      hostOptions: { magpieUrl: `http://127.0.0.1:${mockMagpiePort}` },
+    });
+
+    try {
+      const oldPort = inst.port;
+      const probe = net.createServer();
+      const targetPort = await listenServer(probe);
+      await closeServer(probe);
+
+      // Force quota-proxy.json rename to fail by creating a directory at that path
+      const cfgPath = path.join(failDir, "quota-proxy.json");
+      if (fs.existsSync(cfgPath)) fs.unlinkSync(cfgPath);
+      fs.mkdirSync(cfgPath);
+
+      const res = await localHttpRequest({
+        port: oldPort,
+        method: "POST",
+        reqPath: "/api/port",
+        headers: {
+          Host: `127.0.0.1:${oldPort}`,
+          "Content-Type": "application/json",
+          "X-UI-Token": inst.uiToken,
+        },
+        body: JSON.stringify({ port: targetPort }),
+      });
+      assert.equal(res.statusCode, 500);
+      assert.equal(inst.port, oldPort);
+
+      // Candidate port MUST have been closed (can immediately rebind it)
+      const checkFree = net.createServer();
+      const rebound = await new Promise((resolve, reject) => {
+        checkFree.once("error", reject);
+        checkFree.listen(targetPort, "127.0.0.1", () => resolve(checkFree.address().port));
+      });
+      assert.equal(rebound, targetPort);
+      await closeServer(checkFree);
+
+      // Old port is still healthy
+      const healthOld = await localHttpRequest({
+        port: oldPort,
+        reqPath: "/health",
+        headers: { Host: `127.0.0.1:${oldPort}` },
+      });
+      assert.equal(healthOld.statusCode, 200);
+      assert.equal(JSON.parse(healthOld.body).port, oldPort);
+    } finally {
+      const cfgPath = path.join(failDir, "quota-proxy.json");
+      try {
+        if (fs.existsSync(cfgPath) && fs.statSync(cfgPath).isDirectory()) fs.rmdirSync(cfgPath);
+      } catch {}
+      await inst.close();
+    }
+  });
+
+  it("preserves CONNECT half-close reverse data after upstream FIN and drains active tunnels on close", async () => {
+    const serverReceivedAfterFin = [];
+    const halfCloseSrv = net.createServer({ allowHalfOpen: true }, (sock) => {
+      const chunks = [];
+      sock.on("data", (d) => chunks.push(d));
+      sock.on("end", () => {
+        serverReceivedAfterFin.push(Buffer.concat(chunks).toString("utf8"));
+        sock.destroy();
+      });
+      // Upstream sends payload and immediately half-closes (FIN) BEFORE client sends its 3-byte ACK!
+      sock.end("HELLO");
+    });
+    const halfClosePort = await listenServer(halfCloseSrv);
+
+    const idleSockets = new Set();
+    const idleSrv = net.createServer((sock) => {
+      idleSockets.add(sock);
+      sock.on("close", () => idleSockets.delete(sock));
+    });
+    const idlePort = await listenServer(idleSrv);
+
+    const inst = await startServer({
+      configDir: null,
+      portOverride: 0,
+      hostOptions: { magpieUrl: `http://127.0.0.1:${mockMagpiePort}` },
+      upstreamResolver: (host) => {
+        if (host === "halfclose.example") return { host: "127.0.0.1", port: halfClosePort };
+        if (host === "idle.example") return { host: "127.0.0.1", port: idlePort };
+        throw new Error(`Unexpected host: ${host}`);
+      },
+    });
+
+    try {
+      // Upstream sends "HELLO" + FIN first; client waits for EOF then sends "ACK" + FIN
+      const conn = await openProxyConnect(inst.port, "halfclose.example:443");
+      assert.equal(conn.statusCode, 200);
+      const clientSocket = conn.socket;
+      const gotFromUpstream = await new Promise((resolve, reject) => {
+        const chunks = [];
+        clientSocket.on("error", reject);
+        clientSocket.on("data", (d) => chunks.push(d));
+        clientSocket.on("end", () => {
+          // After receiving upstream FIN, send 3-byte confirmation and close
+          clientSocket.end("ACK");
+          resolve(Buffer.concat(chunks).toString("utf8"));
+        });
+      });
+      assert.equal(gotFromUpstream, "HELLO");
+      // Give upstream a moment to receive ACK + FIN
+      await new Promise((r) => setTimeout(r, 80));
+      assert.deepEqual(serverReceivedAfterFin, ["ACK"]);
+
+      // Keep an active CONNECT tunnel open and verify inst.close() completes quickly (< 1000ms)
+      const idleConn = await openProxyConnect(inst.port, "idle.example:443");
+      assert.equal(idleConn.statusCode, 200);
+      idleConn.socket.on("error", () => {});
+
+      const t0 = Date.now();
+      await inst.close();
+      const elapsed = Date.now() - t0;
+      assert.ok(elapsed < 1000, `expected inst.close() to complete promptly with active CONNECT, took ${elapsed}ms`);
+      idleConn.socket.destroy();
+    } finally {
+      await inst.close();
+      await closeServer(halfCloseSrv);
+      await closeServer(idleSrv, idleSockets);
+    }
+  });
+
+  it("forwards WebSocket HTTP/1.1 upgrade over both MITM wss:// and absolute-form ws://", async () => {
+    const wsSockets = new Set();
+    const attachWsEcho = (server) => {
+      server.on("upgrade", (req, socket, head) => {
+        wsSockets.add(socket);
+        socket.on("close", () => wsSockets.delete(socket));
+        socket.on("error", () => socket.destroy());
+        const key = String(req.headers["sec-websocket-key"] || "");
+        socket.write(
+          [
+            "HTTP/1.1 101 Switching Protocols",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            `X-Echo-Path: ${req.url}`,
+            `X-Echo-Key: ${key}`,
+            "",
+            "",
+          ].join("\r\n"),
+        );
+        if (head && head.length > 0) socket.write(head);
+        socket.on("data", (chunk) => socket.write(Buffer.concat([Buffer.from("ECHO:"), chunk])));
+      });
+    };
+
+    const mockWssServer = https.createServer(anthropicCert, (req, res) => {
+      res.writeHead(426);
+      res.end();
+    });
+    attachWsEcho(mockWssServer);
+    const mockWssPort = await listenServer(mockWssServer);
+
+    const mockWsServer = http.createServer((req, res) => {
+      res.writeHead(426);
+      res.end();
+    });
+    attachWsEcho(mockWsServer);
+    const mockWsPort = await listenServer(mockWsServer);
+
+    const inst = await startServer({
+      configDir: null,
+      portOverride: 0,
+      hostOptions: {
+        magpieUrl: `http://127.0.0.1:${mockMagpiePort}`,
+        enabledProviders: { claude: true },
+      },
+      upstreamResolver: (host) => {
+        if (host === "api.anthropic.com") return { host: "127.0.0.1", port: mockWssPort };
+        if (host === "example.com") return { host: "127.0.0.1", port: mockWsPort };
+        throw new Error(`Unexpected host: ${host}`);
+      },
+      upstreamTlsOptions: { rejectUnauthorized: false },
+    });
+    const instCaPem = await inst.caManager.getCaCertPem();
+
+    try {
+      // 1. MITM wss:// upgrade on enabled allowlisted host (api.anthropic.com)
+      const conn = await openProxyConnect(inst.port, "api.anthropic.com:443");
+      assert.equal(conn.statusCode, 200);
+      const wssReply = await new Promise((resolve, reject) => {
+        const ts = tls.connect({
+          socket: conn.socket,
+          servername: "api.anthropic.com",
+          ca: instCaPem,
+          rejectUnauthorized: true,
+        });
+        ts.once("error", reject);
+        let buf = Buffer.alloc(0);
+        let upgraded = false;
+        let headerText = "";
+        ts.once("secureConnect", () => {
+          ts.write(
+            [
+              "GET /v1/realtime?beta=1 HTTP/1.1",
+              "Host: api.anthropic.com",
+              "Upgrade: websocket",
+              "Connection: Upgrade",
+              "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+              "Sec-WebSocket-Version: 13",
+              "",
+              "",
+            ].join("\r\n"),
+          );
+        });
+        ts.on("data", (chunk) => {
+          buf = Buffer.concat([buf, chunk]);
+          if (!upgraded) {
+            const idx = buf.indexOf("\r\n\r\n");
+            if (idx < 0) return;
+            headerText = buf.subarray(0, idx).toString("utf8");
+            buf = buf.subarray(idx + 4);
+            upgraded = true;
+            ts.write("ping-wss");
+          }
+          if (upgraded && buf.includes("ECHO:ping-wss")) {
+            ts.destroy();
+            resolve({ headerText, frame: buf.toString("utf8") });
+          }
+        });
+      });
+      assert.ok(wssReply.headerText.includes("101 Switching Protocols"));
+      assert.ok(wssReply.headerText.includes("X-Echo-Path: /v1/realtime?beta=1"));
+      assert.ok(wssReply.frame.includes("ECHO:ping-wss"));
+
+      // 2. Plain absolute-form ws:// upgrade on main HTTP server (RFC 9110 http:// request-target)
+      const wsReply = await new Promise((resolve, reject) => {
+        const sock = net.connect(inst.port, "127.0.0.1");
+        sock.once("error", reject);
+        let buf = Buffer.alloc(0);
+        let upgraded = false;
+        let headerText = "";
+        sock.once("connect", () => {
+          sock.write(
+            [
+              "GET http://example.com/live-ws HTTP/1.1",
+              "Host: example.com",
+              "Upgrade: websocket",
+              "Connection: Upgrade",
+              "Sec-WebSocket-Key: cGxhaW4td3Mta2V5",
+              "Sec-WebSocket-Version: 13",
+              "",
+              "",
+            ].join("\r\n"),
+          );
+        });
+        sock.on("data", (chunk) => {
+          buf = Buffer.concat([buf, chunk]);
+          if (!upgraded) {
+            const idx = buf.indexOf("\r\n\r\n");
+            if (idx < 0) return;
+            headerText = buf.subarray(0, idx).toString("utf8");
+            buf = buf.subarray(idx + 4);
+            upgraded = true;
+            sock.write("ping-ws");
+          }
+          if (upgraded && buf.includes("ECHO:ping-ws")) {
+            sock.destroy();
+            resolve({ headerText, frame: buf.toString("utf8") });
+          }
+        });
+      });
+      assert.ok(wsReply.headerText.includes("101 Switching Protocols"));
+      assert.ok(wsReply.headerText.includes("X-Echo-Path: /live-ws"));
+      assert.ok(wsReply.frame.includes("ECHO:ping-ws"));
+    } finally {
+      await inst.close();
+      await closeServer(mockWssServer, wsSockets);
+      await closeServer(mockWsServer, wsSockets);
+    }
+  });
+
+  it("handles oversized control payloads (413), absolute https:// via HTTP proxy, upstream self-loop aliases, and TLS handshake timeouts", async () => {
+    // 1. >256 KiB POST /api/config reliably returns HTTP 413 JSON (not connection reset)
+    const oversizedBody = JSON.stringify({ pad: "a".repeat(260 * 1024) });
+    const res413 = await localHttpRequest({
+      port: proxyInstance.port,
+      method: "POST",
+      reqPath: "/api/config",
+      headers: {
+        Host: `127.0.0.1:${proxyInstance.port}`,
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(oversizedBody),
+        "X-UI-Token": proxyInstance.uiToken,
+      },
+      body: oversizedBody,
+    });
+    assert.equal(res413.statusCode, 413);
+    assert.ok(JSON.parse(res413.body).error.toLowerCase().includes("too large"));
+
+    // 2. Absolute-form `GET https://example.com/...` over HTTP upstream proxy uses CONNECT + target TLS
+    const httpUpConnects = [];
+    const httpUpPlainReqs = [];
+    const httpUpSockets = new Set();
+    const mockHttpUpstream = http.createServer((req, res) => {
+      httpUpPlainReqs.push(req.url);
+      res.writeHead(400);
+      res.end("plaintext https forbidden");
+    });
+    mockHttpUpstream.on("connect", (req, c, head) => {
+      httpUpSockets.add(c);
+      c.on("close", () => httpUpSockets.delete(c));
+      httpUpConnects.push(req.url);
+      const t = net.connect(mockExamplePort, "127.0.0.1", () => {
+        c.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (head && head.length > 0) t.write(head);
+        c.pipe(t);
+        t.pipe(c);
+      });
+      httpUpSockets.add(t);
+      t.on("close", () => httpUpSockets.delete(t));
+      t.on("error", () => c.destroy());
+      c.on("error", () => t.destroy());
+    });
+    const httpUpPort = await listenServer(mockHttpUpstream);
+
+    const m16Inst = await startServer({
+      configDir: null,
+      portOverride: 0,
+      hostOptions: {
+        magpieUrl: `http://127.0.0.1:${mockMagpiePort}`,
+        upstreamProxy: `http://local-proxy.test:${httpUpPort}`,
+      },
+      dnsLookup: (hostname, opts, cb) => {
+        if (hostname === "local-proxy.test" || hostname === "self-alias.test") {
+          if (opts && opts.all) cb(null, [{ address: "127.0.0.1", family: 4 }]);
+          else cb(null, "127.0.0.1", 4);
+          return;
+        }
+        if (opts && opts.all) cb(null, [{ address: "93.184.216.34", family: 4 }]);
+        else cb(null, "93.184.216.34", 4);
+      },
+      upstreamTlsOptions: { ca: exampleCert.cert, rejectUnauthorized: true },
+    });
+
+    // 3. TLS handshake timeout: TCP accepts but never completes TLS handshake -> returns 502 quickly
+    const stallSockets = new Set();
+    const stallTlsSrv = net.createServer((s) => {
+      stallSockets.add(s);
+      s.on("close", () => stallSockets.delete(s));
+    });
+    const stallPort = await listenServer(stallTlsSrv);
+    const stallInst = await startServer({
+      configDir: null,
+      portOverride: 0,
+      hostOptions: {
+        magpieUrl: `http://127.0.0.1:${mockMagpiePort}`,
+        enabledProviders: { claude: true },
+      },
+      upstreamResolver: () => ({ host: "127.0.0.1", port: stallPort }),
+      tlsHandshakeTimeoutMs: 150,
+    });
+    const stallCaPem = await stallInst.caManager.getCaCertPem();
+
+    try {
+      // Different port on local alias succeeds via CONNECT + TLS
+      const absHttps = await localHttpRequest({
+        port: m16Inst.port,
+        method: "GET",
+        reqPath: "https://example.com/via-http-connect-tls",
+        headers: { Host: "example.com" },
+      });
+      assert.equal(absHttps.statusCode, 200);
+      assert.equal(JSON.parse(absHttps.body).upstream, "real-example");
+      assert.deepEqual(httpUpConnects, ["example.com:443"]);
+      assert.deepEqual(httpUpPlainReqs, []);
+
+      // Upstream alias resolving to 127.0.0.1 on the proxy's OWN active port is blocked (403)
+      m16Inst.configStore.update(
+        { upstreamProxy: `http://self-alias.test:${m16Inst.port}` },
+        { activePort: m16Inst.port },
+      );
+      const selfLoopConn = await openProxyConnect(m16Inst.port, "example.com:443");
+      selfLoopConn.socket.destroy();
+      assert.equal(selfLoopConn.statusCode, 403);
+
+      // Stalled upstream TLS handshake times out cleanly within ~150ms -> 502
+      const t0 = Date.now();
+      const stalledRes = await httpsViaProxy({
+        proxyPort: stallInst.port,
+        host: "api.anthropic.com",
+        method: "GET",
+        reqPath: "/v1/stall-tls",
+        caCert: stallCaPem,
+      });
+      const elapsed = Date.now() - t0;
+      assert.equal(stalledRes.statusCode, 502);
+      assert.ok(elapsed < 2000, `expected fast TLS handshake timeout, took ${elapsed}ms`);
+    } finally {
+      await m16Inst.close();
+      await stallInst.close();
+      await closeServer(mockHttpUpstream, httpUpSockets);
+      await closeServer(stallTlsSrv, stallSockets);
+    }
+  });
+
+  it("allows direct forwarding only to configured local Magpie gateway (HTTP/CONNECT/WS) while blocking other loopback ports, self-port, obfuscated IPs, and DNS rebinding", async () => {
+    const gwSockets = new Set();
+    const mockLocalMagpie = http.createServer((req, res) => {
+      if (req.url === "/v1/messages") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, from: "local-magpie-gateway" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ data: [] }));
+    });
+    mockLocalMagpie.on("upgrade", (req, socket) => {
+      gwSockets.add(socket);
+      socket.on("close", () => gwSockets.delete(socket));
+      socket.write(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-GW-WS: ok\r\n\r\n",
+      );
+      socket.on("data", (d) => socket.write(d));
+    });
+    const gwPort = await listenServer(mockLocalMagpie);
+
+    const otherLoopback = http.createServer((req, res) => {
+      res.writeHead(200);
+      res.end("secret-local-service");
+    });
+    const otherPort = await listenServer(otherLoopback);
+
+    let upstreamProxyHits = 0;
+    const dummyUpstreamProxy = http.createServer((req, res) => {
+      upstreamProxyHits += 1;
+      res.writeHead(500);
+      res.end("must-not-hit-upstream-proxy");
+    });
+    const dummyUpPort = await listenServer(dummyUpstreamProxy);
+
+    const inst = await startServer({
+      configDir: null,
+      portOverride: 0,
+      hostOptions: {
+        magpieUrl: `http://127.0.0.1:${gwPort}`,
+        upstreamProxy: `http://127.0.0.1:${dummyUpPort}`,
+      },
+      dnsLookup: (hostname, opts, cb) => {
+        if (hostname === "rebind-to-magpie.example") {
+          if (opts && opts.all) cb(null, [{ address: "127.0.0.1", family: 4 }]);
+          else cb(null, "127.0.0.1", 4);
+          return;
+        }
+        if (opts && opts.all) cb(null, [{ address: "93.184.216.34", family: 4 }]);
+        else cb(null, "93.184.216.34", 4);
+      },
+    });
+
+    try {
+      // 1. Plain HTTP to 127.0.0.1:<gwPort> and localhost:<gwPort> succeeds directly (never hits upstreamProxy)
+      const r1 = await localHttpRequest({
+        port: inst.port,
+        method: "POST",
+        reqPath: `http://127.0.0.1:${gwPort}/v1/messages`,
+        headers: { Host: `127.0.0.1:${gwPort}` },
+        body: "{}",
+      });
+      assert.equal(r1.statusCode, 200);
+      assert.equal(JSON.parse(r1.body).from, "local-magpie-gateway");
+
+      const r2 = await localHttpRequest({
+        port: inst.port,
+        method: "POST",
+        reqPath: `http://localhost:${gwPort}/v1/messages`,
+        headers: { Host: `localhost:${gwPort}` },
+        body: "{}",
+      });
+      assert.equal(r2.statusCode, 200);
+      assert.equal(JSON.parse(r2.body).from, "local-magpie-gateway");
+      assert.equal(upstreamProxyHits, 0);
+
+      // 2. CONNECT tunnel to 127.0.0.1:<gwPort> succeeds
+      const connOk = await openProxyConnect(inst.port, `127.0.0.1:${gwPort}`);
+      assert.equal(connOk.statusCode, 200);
+      connOk.socket.destroy();
+
+      // 3. WebSocket upgrade to ws://127.0.0.1:<gwPort> succeeds
+      const wsRes = await new Promise((resolve, reject) => {
+        const s = net.connect(inst.port, "127.0.0.1", () => {
+          s.write(
+            `GET http://127.0.0.1:${gwPort}/ws HTTP/1.1\r\nHost: 127.0.0.1:${gwPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+          );
+        });
+        let data = "";
+        s.on("data", (c) => {
+          data += c.toString("utf8");
+          if (data.includes("\r\n\r\n")) {
+            s.destroy();
+            resolve(data);
+          }
+        });
+        s.on("error", reject);
+      });
+      assert.ok(wsRes.startsWith("HTTP/1.1 101") && wsRes.includes("X-GW-WS: ok"));
+
+      // 4. Other local port, own proxy port, obfuscated 0.0.0.0/127.1, and DNS rebinding are STILL 403!
+      for (const blockedUrl of [
+        `http://127.0.0.1:${otherPort}/`,
+        `http://127.0.0.1:${inst.port}/health`,
+        `http://0.0.0.0:${gwPort}/v1/messages`,
+        `http://127.1:${gwPort}/v1/messages`,
+      ]) {
+        const r = await localHttpRequest({
+          port: inst.port,
+          method: "GET",
+          reqPath: blockedUrl,
+          headers: { Host: new URL(blockedUrl).host },
+        });
+        assert.equal(r.statusCode, 403, `expected 403 for ${blockedUrl}`);
+      }
+
+      // Clear upstreamProxy to test direct egress DNS rebinding to local Magpie port is still blocked (403)
+      inst.configStore.update({ upstreamProxy: "" }, { activePort: inst.port });
+      const rebindRes = await localHttpRequest({
+        port: inst.port,
+        method: "GET",
+        reqPath: `http://rebind-to-magpie.example:${gwPort}/v1/messages`,
+        headers: { Host: `rebind-to-magpie.example:${gwPort}` },
+      });
+      assert.equal(rebindRes.statusCode, 403);
+    } finally {
+      await inst.close();
+      await closeServer(mockLocalMagpie, gwSockets);
+      await closeServer(otherLoopback);
+      await closeServer(dummyUpstreamProxy);
     }
   });
 });

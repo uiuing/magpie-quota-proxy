@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import vm from "node:vm";
 import { describe, it } from "node:test";
 import {
   buildAntigravitySummaryPayload,
@@ -13,9 +15,16 @@ import {
   buildGeminiQuotaPayload,
   buildGrokUsagePayload,
   buildProviderPoolSnapshots,
+  buildProviderSnapshotForProvider,
   classifyMagpieQuotas,
+  formatQuotaSummary,
+  isAccountSelected,
 } from "../lib/adapter.mjs";
-import { ALLOWED_MITM_HOSTS as CA_ALLOWED_MITM_HOSTS, createCaManager } from "../lib/ca.mjs";
+import {
+  ALLOWED_MITM_HOSTS as CA_ALLOWED_MITM_HOSTS,
+  createCaManager,
+  validateCaKeyPair,
+} from "../lib/ca.mjs";
 import {
   createConfigStore,
   defaultConfig,
@@ -29,6 +38,8 @@ import { createMagpieFetcher } from "../lib/fetcher.mjs";
 import { generatePacScript } from "../lib/server.mjs";
 import {
   clusterResetWaves,
+  getEffectiveWindowUsedPercent,
+  inferWindowSpanMs,
   isHeldByLongerWindow,
   isStaleWindow,
   summarizeProviderQuotas,
@@ -1395,6 +1406,900 @@ describe("Control UI HTML conventions & minimalist copy", () => {
       assert.ok(String(UI_MESSAGES["zh-CN"][key]).trim().length > 0, `empty zh-CN key: ${key}`);
       assert.ok(String(UI_MESSAGES["zh-TW"][key]).trim().length > 0, `empty zh-TW key: ${key}`);
       assert.ok(String(UI_MESSAGES.en[key]).trim().length > 0, `empty en key: ${key}`);
+    }
+  });
+});
+
+describe("protocol, pooling, config, and UI edge cases", () => {
+  it("fetches loopback Magpie directly via node:http (immune to HTTP_PROXY) and enforces bounded JSON/error byte limits", async () => {
+    const bigPayload = JSON.stringify({ data: [{ provider: "claude", user: "a", pad: "x".repeat(4096) }] });
+    const hugeErrText = "E".repeat(8192);
+    let mode = "ok";
+
+    const srv = http.createServer((req, res) => {
+      if (req.url?.startsWith("/v1/magpie/accounts")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ data: [{ provider: "claude", user: "a", on: true }] }));
+        return;
+      }
+      if (mode === "big") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(bigPayload);
+        return;
+      }
+      if (mode === "err") {
+        res.writeHead(500, { "Content-Type": "text/plain" });
+        res.end(hugeErrText);
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ data: [{ provider: "claude", user: "a", windows: [{ name: "5h", used: 15 }] }] }));
+    });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const port = srv.address().port;
+
+    try {
+      // 1. Default fetchImpl on loopback bypasses proxy env vars (node:http direct)
+      const directFetcher = createMagpieFetcher({
+        maxJsonBytes: 2048,
+        maxErrorBytes: 256,
+      });
+      const okRes = await directFetcher.fetchSnapshot({
+        magpieUrl: `http://127.0.0.1:${port}`,
+        refreshMode: "kept",
+      });
+      assert.equal(okRes.quotas[0].windows[0].used, 15);
+
+      // 2. Oversized JSON response (> maxJsonBytes) rejected cleanly on node:http path
+      mode = "big";
+      directFetcher.invalidate();
+      await assert.rejects(
+        () =>
+          directFetcher.fetchSnapshot({
+            magpieUrl: `http://127.0.0.1:${port}`,
+            refreshMode: "kept",
+          }),
+        /exceeded 2048 bytes/i,
+      );
+
+      // 3. Oversized error response bounded & truncated to 160 chars
+      mode = "err";
+      directFetcher.invalidate();
+      await assert.rejects(
+        () =>
+          directFetcher.fetchSnapshot({
+            magpieUrl: `http://127.0.0.1:${port}`,
+            refreshMode: "kept",
+          }),
+        (err) => {
+          assert.ok(String(err.message).startsWith("Magpie HTTP 500: "));
+          assert.ok(String(err.message).length <= "Magpie HTTP 500: ".length + 160);
+          return true;
+        },
+      );
+
+      // 4. Streaming fetchImpl path also enforces maxJsonBytes & remote URLs still use fetchImpl
+      const remoteCalls = [];
+      const streamFetch = async (url) => {
+        remoteCalls.push(url);
+        if (url.endsWith("/v1/magpie/accounts")) {
+          return { ok: true, status: 200, json: async () => ({ data: [] }) };
+        }
+        const chunk = new TextEncoder().encode("x".repeat(1024));
+        let sent = 0;
+        const body = new ReadableStream({
+          pull(controller) {
+            if (sent >= 4) {
+              controller.close();
+              return;
+            }
+            sent += 1;
+            controller.enqueue(chunk);
+          },
+        });
+        return { ok: true, status: 200, headers: new Headers(), body };
+      };
+      const remoteFetcher = createMagpieFetcher({
+        fetchImpl: streamFetch,
+        maxJsonBytes: 1500,
+      });
+      await assert.rejects(
+        () =>
+          remoteFetcher.fetchSnapshot({
+            magpieUrl: "https://remote-magpie.example:3425",
+            refreshMode: "kept",
+          }),
+        /exceeded 1500 bytes/i,
+      );
+      assert.ok(remoteCalls.some((u) => u.startsWith("https://remote-magpie.example:3425")));
+    } finally {
+      await new Promise((r) => srv.close(r));
+    }
+  });
+
+  it("formats Codex usage payload with strongly typed rate_limit fields and monthly 30d summary", () => {
+    const t5h = new Date(NOW + 2 * 3_600_000 + 30_000).toISOString();
+    const t7d = new Date(NOW + 5 * 86_400_000).toISOString();
+    const t30d = new Date(NOW + 20 * 86_400_000).toISOString();
+
+    // 1. Normal 5h + 7d with fractional used -> integers, positive limit_window_seconds, reset_after_seconds, allowed=true
+    const p1 = buildCodexUsagePayload(
+      {
+        plan: "ChatGPT Pro",
+        windows: [
+          { name: "5-hour", used: 33.7, resetsAt: t5h },
+          { name: "7-day", used: 49.2, resetsAt: t7d },
+        ],
+      },
+      NOW,
+    );
+    assert.equal(p1.plan_type, "pro");
+    assert.equal(p1.rate_limit.allowed, true);
+    assert.equal(p1.rate_limit.limit_reached, false);
+    assert.equal(Number.isInteger(p1.rate_limit.primary_window.used_percent), true);
+    assert.equal(p1.rate_limit.primary_window.used_percent, 34);
+    assert.equal(p1.rate_limit.primary_window.limit_window_seconds, 18000);
+    assert.equal(p1.rate_limit.primary_window.reset_at, Math.floor(Date.parse(t5h) / 1000));
+    assert.equal(p1.rate_limit.primary_window.reset_after_seconds, 7230);
+    assert.equal(p1.rate_limit.secondary_window.used_percent, 49);
+    assert.equal(p1.rate_limit.secondary_window.limit_window_seconds, 604800);
+    assert.equal(p1.rate_limit.secondary_window.reset_after_seconds, 5 * 86400);
+
+    // 2. Exhausted secondary -> allowed=false, limit_reached=true; missing resetsAt omits null fields
+    const p2 = buildCodexUsagePayload(
+      {
+        windows: [
+          { name: "custom-primary", used: 20 },
+          { name: "7 days", used: 100 },
+        ],
+      },
+      NOW,
+    );
+    assert.equal(p2.rate_limit.allowed, false);
+    assert.equal(p2.rate_limit.limit_reached, true);
+    assert.equal(p2.rate_limit.primary_window.limit_window_seconds, 18000);
+    assert.equal("reset_at" in p2.rate_limit.primary_window, false);
+    assert.equal("reset_after_seconds" in p2.rate_limit.primary_window, false);
+    assert.equal(p2.rate_limit.secondary_window.used_percent, 100);
+    assert.equal(p2.rate_limit.secondary_window.limit_window_seconds, 604800);
+
+    // 3. Monthly Codex window gets 30d limit_window_seconds and summary reads "30d" (not "5h")
+    const pMonthly = buildCodexUsagePayload(
+      {
+        plan: "team",
+        windows: [{ name: "Monthly", used: 25, resetsAt: t30d }],
+      },
+      NOW,
+    );
+    assert.equal(pMonthly.rate_limit.primary_window.limit_window_seconds, 2592000);
+    const summaryText = formatQuotaSummary("codex", pMonthly, 2);
+    assert.equal(summaryText, "30d 75% (2)");
+    assert.equal(summaryText.includes("5h"), false);
+  });
+
+  it("enforces atomic config rollback, exact plugin matching, persistent clearMagpieApiKey, and paired SOCKS5 credentials", () => {
+    // Single-sided SOCKS5 username/password rejected
+    for (const bad of [
+      "socks5://alice@127.0.0.1:1080",
+      "socks5://alice:@127.0.0.1:1080",
+      "socks5://:secret@127.0.0.1:1080",
+      "socks5h://alice@127.0.0.1:1080",
+      "socks5h://:secret@127.0.0.1:1080",
+    ]) {
+      assert.equal(validateUpstreamProxy(bad, 3479).ok, false, `expected reject: ${bad}`);
+    }
+    assert.equal(validateUpstreamProxy("socks5://alice:secret@127.0.0.1:1080", 3479).ok, true);
+    assert.equal(validateUpstreamProxy("socks5://127.0.0.1:1080", 3479).ok, true);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-qp-h3-"));
+    try {
+      // Failed config persistence leaves in-memory state untouched
+      const store = createConfigStore({ configDir: tmpDir });
+      store.update({ noProxy: "keep.local" });
+      assert.equal(store.get().noProxy, "keep.local");
+
+      // Replace quota-proxy.json with a directory so fs.renameSync fails atomically
+      const cfgPath = path.join(tmpDir, "quota-proxy.json");
+      fs.unlinkSync(cfgPath);
+      fs.mkdirSync(cfgPath);
+      assert.throws(() => store.update({ noProxy: "mutated.local" }));
+      assert.equal(store.get().noProxy, "keep.local");
+      fs.rmdirSync(cfgPath);
+
+      // Clearing host-injected magpieApiKey persists across restart
+      const l4Dir = path.join(tmpDir, "l4");
+      const s1 = createConfigStore({
+        configDir: l4Dir,
+        hostOptions: { magpieApiKey: "host-injected-key" },
+      });
+      assert.equal(s1.get().magpieApiKey, "host-injected-key");
+      s1.update({ clearMagpieApiKey: true });
+      assert.equal(s1.get().magpieApiKey, "");
+
+      const s2 = createConfigStore({
+        configDir: l4Dir,
+        hostOptions: { magpieApiKey: "host-injected-key" },
+      });
+      assert.equal(s2.get().magpieApiKey, "");
+      assert.equal(s2.getPublic().hasMagpieApiKey, false);
+
+      // Setting a new key later works and persists
+      s2.update({ magpieApiKey: "new-user-key" });
+      const s3 = createConfigStore({
+        configDir: l4Dir,
+        hostOptions: { magpieApiKey: "host-injected-key" },
+      });
+      assert.equal(s3.get().magpieApiKey, "new-user-key");
+
+      // syncPluginPortInMagpie exact matching + structured status
+      const m10Dir = path.join(tmpDir, "m10");
+      fs.mkdirSync(m10Dir, { recursive: true });
+      const pluginsPath = path.join(m10Dir, "plugins.json");
+      fs.writeFileSync(
+        pluginsPath,
+        JSON.stringify({
+          plugins: [
+            { spec: "github:someone/magpie-quota-proxy-fork", options: { port: 1111 } },
+            { spec: "magpie-quota-proxy-v2", options: { port: 2222 } },
+            { spec: "/opt/plugins/magpie-quota-proxy-backup", options: { port: 3333 } },
+          ],
+        }),
+      );
+      const noMatch = syncPluginPortInMagpie({ configDir: m10Dir, port: 4500 });
+      assert.equal(noMatch.status, "noop");
+      assert.equal(noMatch.updated, false);
+      assert.equal(noMatch.reason, "entry-not-found");
+
+      // Exact spec match updates only the real entry
+      fs.writeFileSync(
+        pluginsPath,
+        JSON.stringify({
+          plugins: [
+            { spec: "github:someone/magpie-quota-proxy-fork", options: { port: 1111 } },
+            { spec: "github:uiuing/magpie-quota-proxy#main", options: { port: 3479 } },
+          ],
+        }),
+      );
+      const updated = syncPluginPortInMagpie({ configDir: m10Dir, port: 4501 });
+      assert.equal(updated.status, "updated");
+      assert.equal(updated.updated, true);
+      assert.equal(updated.reason, "saved");
+      const afterSync = JSON.parse(fs.readFileSync(pluginsPath, "utf8"));
+      assert.equal(afterSync.plugins[0].options.port, 1111);
+      assert.equal(afterSync.plugins[1].options.port, 4501);
+
+      const noopSame = syncPluginPortInMagpie({ configDir: m10Dir, port: 4501 });
+      assert.equal(noopSame.status, "noop");
+      assert.equal(noopSame.reason, "up-to-date");
+
+      // Invalid JSON returns status: "error"
+      fs.writeFileSync(pluginsPath, "{bad json");
+      const errSync = syncPluginPortInMagpie({ configDir: m10Dir, port: 4502 });
+      assert.equal(errSync.status, "error");
+      assert.equal(errSync.updated, false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports NO_PROXY host:port and bracketed IPv6 without bypassing mismatched ports", () => {
+    assert.equal(shouldBypassUpstream("internal.local", "internal.local:8080", 8080), true);
+    assert.equal(shouldBypassUpstream("internal.local", "internal.local:8080", 8081), false);
+    assert.equal(shouldBypassUpstream("internal.local", "internal.local:8080"), false);
+    assert.equal(shouldBypassUpstream("api.corp.example", ".corp.example:8443", 8443), true);
+    assert.equal(shouldBypassUpstream("api.corp.example", ".corp.example:8443", 443), false);
+    assert.equal(shouldBypassUpstream("::1", "[::1]:8080", 8080), true);
+    assert.equal(shouldBypassUpstream("::1", "[::1]:8080", 9090), false);
+    assert.equal(shouldBypassUpstream("[0::1]", "[::1]:8080", 8080), true);
+    assert.equal(shouldBypassUpstream("2001:db8::1", "[2001:db8::1]:8443", 8443), true);
+    assert.equal(shouldBypassUpstream("2001:db8::1", "[2001:db8::1]:8443", 443), false);
+    assert.equal(shouldBypassUpstream("example.com", "example.com", 443), true);
+  });
+
+  it("keeps remote ATYP=0x03 for domains on socks5:// and socks5h://, uses 0x01/0x04 for IP literals, and rejects single-sided credentials", async () => {
+    await assert.rejects(
+      () => connectViaSocks5Proxy("socks5://alice@127.0.0.1:1080", "example.com", 443),
+      /both username and password/i,
+    );
+    await assert.rejects(
+      () => connectViaSocks5Proxy("socks5h://:secret@127.0.0.1:1080", "example.com", 443),
+      /both username and password/i,
+    );
+
+    const seen = [];
+    const sockets = new Set();
+    const srv = net.createServer((c) => {
+      sockets.add(c);
+      c.on("close", () => sockets.delete(c));
+      let phase = "greeting";
+      let buf = Buffer.alloc(0);
+      c.on("data", (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        if (phase === "greeting") {
+          if (buf.length < 2 || buf.length < 2 + buf[1]) return;
+          buf = buf.subarray(2 + buf[1]);
+          phase = "connect";
+          c.write(Buffer.from([0x05, 0x00]));
+          return;
+        }
+        if (phase === "connect") {
+          if (buf.length < 4) return;
+          const atyp = buf[3];
+          let reqLen = 0;
+          let addr = null;
+          if (atyp === 0x01) {
+            reqLen = 10;
+            if (buf.length < reqLen) return;
+            addr = [...buf.subarray(4, 8)].join(".");
+          } else if (atyp === 0x04) {
+            reqLen = 22;
+            if (buf.length < reqLen) return;
+            addr = Buffer.from(buf.subarray(4, 20));
+          } else if (atyp === 0x03) {
+            if (buf.length < 5) return;
+            reqLen = 4 + 1 + buf[4] + 2;
+            if (buf.length < reqLen) return;
+            addr = buf.subarray(5, 5 + buf[4]).toString("utf8");
+          }
+          seen.push({ atyp, addr, port: buf.readUInt16BE(reqLen - 2) });
+          phase = "done";
+          c.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]));
+        }
+      });
+    });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const port = srv.address().port;
+
+    try {
+      // Both socks5:// and socks5h:// send ATYP=0x03 DOMAINNAME for domains
+      const s1 = await connectViaSocks5Proxy(`socks5://127.0.0.1:${port}`, "api.anthropic.com", 443, 3000);
+      s1.destroy();
+      assert.equal(seen[0].atyp, 0x03);
+      assert.equal(seen[0].addr, "api.anthropic.com");
+
+      const s2 = await connectViaSocks5Proxy(`socks5h://127.0.0.1:${port}`, "remote-only.internal", 443, 3000);
+      s2.destroy();
+      assert.equal(seen[1].atyp, 0x03);
+      assert.equal(seen[1].addr, "remote-only.internal");
+
+      // IPv4 and IPv6 literals still use ATYP=0x01 and ATYP=0x04
+      const s3 = await connectViaSocks5Proxy(`socks5://127.0.0.1:${port}`, "93.184.216.34", 443, 3000);
+      s3.destroy();
+      assert.equal(seen[2].atyp, 0x01);
+      assert.equal(seen[2].addr, "93.184.216.34");
+
+      const s4 = await connectViaSocks5Proxy(`socks5://127.0.0.1:${port}`, "2606:4700::1111", 443, 3000);
+      s4.destroy();
+      assert.equal(seen[3].atyp, 0x04);
+      assert.equal(seen[3].addr.readUInt16BE(0), 0x2606);
+    } finally {
+      for (const s of sockets) s.destroy();
+      await new Promise((r) => srv.close(r));
+    }
+  });
+
+  it("handles /v1/magpie/accounts 404/cold-start fail-open with keptCache protection and stale snapshot reuse with liveCache cooldown", async () => {
+    let clock = NOW;
+    let accountsMode = "ok"; // "ok" | "404" | "503"
+    let accountsCalls = 0;
+    let quotasCalls = 0;
+
+    const fakeFetch = async (url) => {
+      if (url.endsWith("/v1/magpie/accounts")) {
+        accountsCalls += 1;
+        if (accountsMode === "404") {
+          return { ok: false, status: 404, text: async () => "Not Found" };
+        }
+        if (accountsMode === "503") {
+          return { ok: false, status: 503, text: async () => "Service Unavailable" };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [
+              { provider: "claude", user: "on@x.com", on: true },
+              { provider: "claude", user: "off@x.com", on: false },
+            ],
+          }),
+        };
+      }
+      quotasCalls += 1;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: [
+            { provider: "claude", user: "on@x.com", windows: [{ name: "5h", used: 20 }] },
+            { provider: "claude", user: "off@x.com", windows: [{ name: "5h", used: 100 }] },
+            { provider: "claude", user: "inline-off@x.com", on: false, windows: [{ name: "5h", used: 90 }] },
+          ],
+        }),
+      };
+    };
+
+    const fetcher = createMagpieFetcher({
+      fetchImpl: fakeFetch,
+      now: () => clock,
+      keptTtlMs: 2_000,
+      liveTtlMs: 30_000,
+      liveSoftTimeoutMs: 0,
+    });
+
+    // 1. Cold start with transient 503 -> pragmatic fail-open (inline on:false still excluded),
+    //    writes 2s keptCache (prevents stampede) without pinning 30s liveCache
+    accountsMode = "503";
+    const cold = await fetcher.fetchSnapshot({ magpieUrl: "http://127.0.0.1:3425", refreshMode: "live" });
+    assert.equal(cold.accounts, null);
+    assert.equal(cold.accountsStatus, "unavailable");
+    const coldSnap = buildProviderSnapshotForProvider(
+      cold.quotas,
+      cold.accounts,
+      "claude",
+      { enabledProviders: { claude: true } },
+      NOW,
+      { accountsStatus: cold.accountsStatus },
+    );
+    assert.equal(coldSnap.selectedAccounts, 2);
+    assert.equal(coldSnap.hasQuotaData, true);
+
+    // Within 2s, kept mode hits keptCache without calling upstream again
+    const coldKeptHit = await fetcher.fetchSnapshot({ magpieUrl: "http://127.0.0.1:3425", refreshMode: "kept" });
+    assert.equal(coldKeptHit.source, "kept-cache");
+    assert.equal(quotasCalls, 1);
+
+    // 2. Immediately recover on next live call (cold unavailable was NOT pinned in 30s liveCache)
+    accountsMode = "ok";
+    const warm = await fetcher.fetchSnapshot({ magpieUrl: "http://127.0.0.1:3425", refreshMode: "live" });
+    assert.equal(warm.accountsStatus, "fresh");
+    assert.equal(accountsCalls, 2);
+
+    // 3. After TTL expires, /accounts fails again -> reuses lastValidAccounts (off@x.com stays excluded)
+    //    AND commits liveCache cooldown to prevent 429 storms
+    clock += 35_000;
+    accountsMode = "503";
+    const degraded = await fetcher.fetchSnapshot({ magpieUrl: "http://127.0.0.1:3425", refreshMode: "live" });
+    assert.equal(degraded.accountsStatus, "stale");
+    assert.equal(degraded.accounts.length, 2);
+    const degradedSnap = buildProviderSnapshotForProvider(
+      degraded.quotas,
+      degraded.accounts,
+      "claude",
+      { enabledProviders: { claude: true } },
+      NOW,
+      { accountsStatus: degraded.accountsStatus },
+    );
+    assert.equal(degradedSnap.selectedAccounts, 1);
+    assert.equal(degradedSnap.payload.five_hour.utilization, 20);
+
+    // Within 30s cooldown, stale snapshot serves from live-cache without hammering Magpie
+    const cooled = await fetcher.fetchSnapshot({ magpieUrl: "http://127.0.0.1:3425", refreshMode: "live" });
+    assert.equal(cooled.source, "live-cache");
+    assert.equal(accountsCalls, 3);
+
+    // 4. Unsupported 404 -> accountsStatus="unsupported", fail-open and cached in liveCache
+    clock += 35_000;
+    accountsMode = "404";
+    const unsup = await fetcher.fetchSnapshot({ magpieUrl: "http://127.0.0.1:3425", refreshMode: "live" });
+    assert.equal(unsup.accountsStatus, "unsupported");
+    assert.equal(unsup.accountsError, "");
+    const unsupCached = await fetcher.fetchSnapshot({ magpieUrl: "http://127.0.0.1:3425", refreshMode: "live" });
+    assert.equal(unsupCached.source, "live-cache");
+  });
+
+  it("prefers stable id/pin account keys against reorder/delete drift with unambiguous legacy compatibility", () => {
+    const qA = { provider: "claude", user: "dup@x.com", id: "acc-a", windows: [{ name: "5h", used: 10 }] };
+    const qB = { provider: "claude", user: "dup@x.com", id: "acc-b", windows: [{ name: "5h", used: 80 }] };
+    const qUnique = { provider: "claude", user: "solo@x.com", pin: "pin-solo", windows: [{ name: "5h", used: 30 }] };
+
+    const first = classifyMagpieQuotas([qA, qB, qUnique]).proxyAccounts;
+    assert.equal(first[0].key, "claude:id:acc-a");
+    assert.equal(first[1].key, "claude:id:acc-b");
+    assert.equal(first[2].key, "claude:pin:pin-solo");
+    // Ambiguous duplicate identity has no legacyKey; unique identity has legacyKey
+    assert.equal(first[0].legacyKey, null);
+    assert.equal(first[1].legacyKey, null);
+    assert.equal(first[2].legacyKey, "claude:solo@x.com:");
+
+    // Reorder & remove first item -> acc-b retains exact stable key
+    const reordered = classifyMagpieQuotas([qB, qUnique]).proxyAccounts;
+    assert.equal(reordered[0].key, "claude:id:acc-b");
+    const cfg = {
+      enabledProviders: { claude: true },
+      selectionMode: "only-selected",
+      selectedAccounts: ["claude:id:acc-b", "claude:solo@x.com:"],
+    };
+    assert.equal(isAccountSelected(reordered[0], cfg), true);
+    assert.equal(isAccountSelected(reordered[1], cfg), true);
+  });
+
+  it("handles hyphenated 5-hour/7-day blocking, excludes colon/slash scoped weekly from blocking, and computes counting windows consistently", () => {
+    const t5h = new Date(NOW + 2 * 3_600_000).toISOString();
+    const t7d = new Date(NOW + 5 * 86_400_000).toISOString();
+
+    assert.equal(inferWindowSpanMs({ name: "5-hour" }), 5 * 3_600_000);
+    assert.equal(inferWindowSpanMs({ name: "7-day" }), 7 * 86_400_000);
+    assert.equal(inferWindowSpanMs({ name: "30-day" }), 30 * 86_400_000);
+
+    // 1. Hyphenated "5-hour" (10%) blocked by exhausted "7-day" (100%)
+    const hyphenated = [
+      {
+        provider: "claude",
+        windows: [
+          { name: "5-hour", used: 10, resetsAt: t5h },
+          { name: "7-day", used: 100, resetsAt: t7d },
+        ],
+      },
+    ];
+    const hSum = summarizeProviderQuotas(hyphenated, NOW);
+    const h5 = hSum.windows.find((w) => w.name === "5-hour");
+    assert.equal(h5.held, 1);
+    assert.equal(h5.used, 100);
+
+    // 2. Colon / slash scoped weekly windows at 100% must NOT block overall 5-hour
+    const scoped = [
+      {
+        provider: "claude",
+        windows: [
+          { name: "5-hour", used: 15, resetsAt: t5h },
+          { name: "7 days: Opus", used: 100, resetsAt: t7d },
+          { name: "7d/Sonnet", used: 100, resetsAt: t7d },
+        ],
+      },
+    ];
+    const sSum = summarizeProviderQuotas(scoped, NOW);
+    const s5 = sSum.windows.find((w) => w.name === "5-hour");
+    assert.equal(s5.held, 0);
+    assert.equal(s5.used, 15);
+    const claudePayload = buildClaudeUsagePayload({ windows: sSum.windows }, NOW);
+    assert.equal(claudePayload.five_hour.utilization, 15);
+    assert.equal(claudePayload.limits.length, 2);
+    assert.deepEqual(
+      claudePayload.limits.map((l) => l.scope.model.display_name),
+      ["Opus", "Sonnet"],
+    );
+
+    // 3. Counting window (amount/limit without used) produces both 50% and reset waves,
+    //    and exhausted counting longer window holds shorter window at 100%
+    assert.equal(getEffectiveWindowUsedPercent({ amount: 2, limit: 4 }), 50);
+    const countSum = summarizeProviderQuotas(
+      [
+        {
+          provider: "claude",
+          windows: [{ name: "5 hours", amount: 2, limit: 4, resetsAt: t5h }],
+        },
+      ],
+      NOW,
+    );
+    assert.equal(countSum.windows[0].used, 50);
+    assert.equal(countSum.windows[0].resetWaves.length, 1);
+    assert.equal(countSum.windows[0].resetsAt, t5h);
+
+    const countHeldSum = summarizeProviderQuotas(
+      [
+        {
+          provider: "claude",
+          windows: [
+            { name: "5-hour", amount: 1, limit: 10, resetsAt: t5h },
+            { name: "7-day", amount: 10, limit: 10, resetsAt: t7d },
+          ],
+        },
+      ],
+      NOW,
+    );
+    const ch5 = countHeldSum.windows.find((w) => w.name === "5-hour");
+    assert.equal(ch5.held, 1);
+    assert.equal(ch5.used, 100);
+  });
+
+  it("rotates CA atomically in versioned directories with key-cert verification and preserves old CA on failure", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-qp-ca-m11-"));
+    try {
+      const caDir = path.join(tmpDir, "ca");
+      const ca1 = createCaManager({ caDir });
+      const root1 = await ca1.ensureRootCa();
+      assert.ok(fs.existsSync(path.join(caDir, "active.json")));
+      assert.ok(root1.versionId);
+
+      // Pair validation rejects mismatched key/cert
+      const otherDir = path.join(tmpDir, "ca-other");
+      const caOther = createCaManager({ caDir: otherDir });
+      const rootOther = await caOther.ensureRootCa();
+      assert.throws(
+        () => validateCaKeyPair(root1.keyPem, rootOther.certPem),
+        /does not match/i,
+      );
+
+      // Corrupting active key on disk triggers automatic regeneration on fresh manager load
+      fs.writeFileSync(root1.caKeyPath, rootOther.keyPem, { mode: 0o600 });
+      const caReloaded = createCaManager({ caDir });
+      const repaired = await caReloaded.ensureRootCa();
+      assert.notEqual(repaired.sha256, root1.sha256);
+      assert.doesNotThrow(() => validateCaKeyPair(repaired.keyPem, repaired.certPem));
+
+      // Failed rotation with broken openssl binary leaves existing active CA intact
+      const brokenCa = createCaManager({ caDir, opensslBin: "nonexistent-openssl-bin-xyz" });
+      const loadedBefore = await brokenCa.ensureRootCa();
+      assert.equal(loadedBefore.sha256, repaired.sha256);
+      await assert.rejects(() => brokenCa.rotateRootCa());
+      const caAfterFail = createCaManager({ caDir });
+      const loadedAfter = await caAfterFail.ensureRootCa();
+      assert.equal(loadedAfter.sha256, repaired.sha256);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes rapid Control UI toggles without clobbering and preserves reverse-proxy port on switch", async () => {
+    const html = renderUiHtml({ uiToken: "tok-test" });
+    const bootSrc = fs.readFileSync(new URL("../page/boot.js", import.meta.url), "utf8");
+    assert.ok(bootSrc.includes('u.searchParams.set("via", "service")'));
+    assert.ok(html.includes("isDirectLoopbackPortMatch"));
+    assert.ok(html.includes("flushSaveQueue"));
+    assert.ok(html.includes("mutationSeq"));
+
+    // Run the embedded clientMain in a lightweight VM sandbox to test rapid toggles and reverse-proxy port switch
+    const scriptMatch = html.match(/<script>\n([\s\S]*?)\n<\/script>/);
+    assert.ok(scriptMatch);
+
+    const makeEl = () => {
+      const listeners = new Map();
+      return {
+        textContent: "",
+        innerHTML: "",
+        value: "",
+        checked: false,
+        disabled: false,
+        hidden: false,
+        open: false,
+        className: "",
+        dataset: {},
+        style: { setProperty() {} },
+        classList: { toggle() {}, remove() {}, add() {} },
+        addEventListener(ev, fn) {
+          const arr = listeners.get(ev) || [];
+          arr.push(fn);
+          listeners.set(ev, arr);
+        },
+        emit(ev) {
+          for (const fn of listeners.get(ev) || []) fn({ stopPropagation() {}, preventDefault() {} });
+        },
+        querySelectorAll() {
+          return [];
+        },
+      };
+    };
+
+    const posted = [];
+    let releaseFirstPost;
+    let postCount = 0;
+    const replacedUrls = [];
+    let reloaded = false;
+
+    const elements = new Map();
+    const getEl = (id) => {
+      if (!elements.has(id)) elements.set(id, makeEl());
+      return elements.get(id);
+    };
+
+    const provToggleClaude = makeEl();
+    provToggleClaude.dataset = { provToggle: "claude" };
+    const provToggleCodex = makeEl();
+    provToggleCodex.dataset = { provToggle: "codex" };
+    const providersWrap = getEl("providersWrap");
+    providersWrap.querySelectorAll = (sel) => {
+      if (sel === "[data-prov-toggle]") return [provToggleClaude, provToggleCodex];
+      return [];
+    };
+
+    const baseStatus = {
+      port: 3479,
+      proxyUrl: "http://127.0.0.1:3479",
+      pacUrl: "http://127.0.0.1:3479/proxy.pac",
+      lang: "en",
+      autoLang: "en",
+      config: {
+        port: 3479,
+        enabledProviders: { claude: false, codex: false, gemini: false, antigravity: false, grok: false },
+        selectedAccounts: [],
+        excludedAccounts: [],
+        language: "en",
+      },
+      providers: {},
+      activity: [],
+      stats: {},
+    };
+
+    const sandbox = {
+      URL,
+      URLSearchParams,
+      Set,
+      Map,
+      Promise,
+      Date,
+      Math,
+      Number,
+      String,
+      Boolean,
+      Array,
+      Object,
+      JSON,
+      RegExp,
+      Error,
+      setTimeout: (fn) => {
+        // Defer port navigation timers synchronously for deterministic assertion when triggered
+        if (String(fn).includes("location.reload") || String(fn).includes("location.replace")) {
+          fn();
+        }
+        return 1;
+      },
+      clearTimeout() {},
+      matchMedia: () => ({ matches: false }),
+      navigator: { language: "en" },
+      location: {
+        href: "https://proxy.example.com:8443/plugins/quota-proxy/?via=service",
+        hostname: "proxy.example.com",
+        port: "8443",
+        protocol: "https:",
+        origin: "https://proxy.example.com:8443",
+        search: "?via=service",
+        replace(u) {
+          replacedUrls.push(u);
+        },
+        reload() {
+          reloaded = true;
+        },
+      },
+      parent: { postMessage() {} },
+      window: null,
+      document: {
+        documentElement: { lang: "en", dataset: {}, style: { setProperty() {} } },
+        title: "",
+        getElementById: getEl,
+        querySelectorAll: () => [],
+      },
+      fetch: async (url, opts = {}) => {
+        if (url.startsWith("api/status")) {
+          return { ok: true, status: 200, json: async () => structuredClone(baseStatus) };
+        }
+        if (url === "api/config") {
+          const body = JSON.parse(opts.body);
+          posted.push(body);
+          postCount += 1;
+          if (postCount === 1) {
+            await new Promise((r) => {
+              releaseFirstPost = r;
+            });
+          }
+          const next = structuredClone(baseStatus);
+          next.config.enabledProviders = {
+            ...next.config.enabledProviders,
+            ...(body.enabledProviders || {}),
+          };
+          return { ok: true, status: 200, json: async () => ({ ok: true, status: next }) };
+        }
+        if (url === "api/port") {
+          return { ok: true, status: 200, json: async () => ({ ok: true, changed: true, port: 4567 }) };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    };
+    sandbox.window = sandbox;
+    sandbox.window.addEventListener = () => {};
+
+    vm.runInNewContext(scriptMatch[1], sandbox);
+    // Allow initial loadStatus() to resolve
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Rapidly toggle Claude ON, then Codex ON before first POST returns!
+    provToggleClaude.checked = true;
+    provToggleClaude.emit("change");
+    provToggleCodex.checked = true;
+    provToggleCodex.emit("change");
+
+    assert.equal(posted.length, 1);
+    assert.deepEqual(posted[0], { enabledProviders: { claude: true } });
+
+    releaseFirstPost();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(posted.length, 2);
+    assert.deepEqual(posted[1], { enabledProviders: { codex: true } });
+
+    // Switching port from reverse-proxy URL must NOT rewrite proxy port 8443 -> 4567
+    getEl("portInput").value = "4567";
+    getEl("switchPortBtn").emit("click");
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(replacedUrls.length, 0);
+    assert.equal(reloaded, true);
+  });
+
+  it("computes 1000-account single-provider fast path in O(A) without UI detail overhead", () => {
+    const t5h = new Date(NOW + 2 * 3_600_000).toISOString();
+    const t7d = new Date(NOW + 5 * 86_400_000).toISOString();
+    const rawQuotas = [];
+    const rawAccounts = [];
+    const selectedKeys = [];
+
+    for (let i = 0; i < 1000; i += 1) {
+      const id = `acc-${i}`;
+      rawQuotas.push({
+        provider: "claude",
+        id,
+        user: `u${i}@example.com`,
+        plan: "pro",
+        windows: [
+          { name: "5 hours", used: i % 100, resetsAt: t5h },
+          { name: "7 days", used: (i * 3) % 100, resetsAt: t7d },
+        ],
+      });
+      rawAccounts.push({ provider: "claude", id, user: `u${i}@example.com`, on: true });
+      selectedKeys.push(`claude:id:${id}`);
+    }
+    // Add accounts for other providers that single-provider path must skip
+    for (let i = 0; i < 200; i += 1) {
+      rawQuotas.push({
+        provider: "codex",
+        id: `cx-${i}`,
+        user: `c${i}@example.com`,
+        windows: [{ name: "5 hours", used: 50, resetsAt: t5h }],
+      });
+    }
+
+    const cfg = {
+      enabledProviders: { claude: true, codex: true },
+      selectionMode: "only-selected",
+      selectedAccounts: selectedKeys,
+      excludedAccounts: [],
+    };
+
+    const t0 = performance.now();
+    let snap;
+    for (let run = 0; run < 10; run += 1) {
+      snap = buildProviderSnapshotForProvider(rawQuotas, rawAccounts, "claude", cfg, NOW);
+    }
+    const elapsedMs = performance.now() - t0;
+
+    assert.equal(snap.selectedAccounts, 1000);
+    assert.equal(snap.hasQuotaData, true);
+    assert.equal("accounts" in snap, false);
+    assert.ok(elapsedMs < 1500, `expected fast O(A) single-provider path, took ${elapsedMs.toFixed(1)}ms`);
+  });
+
+  it("exposes and cleans up legacyKey on UI toggle and keeps stable ca/ca.crt public path across CA rotations", async () => {
+    // Adapter exposes legacyKey for UI migration
+    const classified = classifyMagpieQuotas([
+      { provider: "claude", user: "old@x.com", pin: "pin-old", windows: [{ name: "5h", used: 10 }] },
+    ]);
+    const providers = buildProviderPoolSnapshots(classified.proxyAccounts, {
+      enabledProviders: { claude: true },
+      excludedAccounts: ["claude:old@x.com:"],
+    });
+    assert.equal(providers.claude.accounts[0].key, "claude:pin:pin-old");
+    assert.equal(providers.claude.accounts[0].legacyKey, "claude:old@x.com:");
+    assert.equal(providers.claude.accounts[0].checked, false);
+
+    // UI checkbox handler must include data-legacy-acct and delete legacyKey on toggle
+    const html = renderUiHtml({ uiToken: "legacy-token" });
+    assert.ok(html.includes("data-legacy-acct"));
+    assert.ok(html.includes("excluded.delete(legacyKey)"));
+    assert.ok(html.includes("selected.delete(legacyKey)"));
+
+    // Rotated CA keeps stable <caDir>/ca.crt in getPublicInfo and install commands
+    const tmpCaDir = fs.mkdtempSync(path.join(os.tmpdir(), "mqp-stable-ca-"));
+    try {
+      const caMgr = createCaManager({ caDir: tmpCaDir });
+      await caMgr.ensureRootCa();
+      await caMgr.rotateRootCa();
+      const pub = await caMgr.getPublicInfo();
+      const expectedStable = path.join(tmpCaDir, "ca.crt");
+      assert.equal(pub.caCertPath, expectedStable);
+      assert.equal(caMgr.caCertPath, expectedStable);
+      const cmdJson = JSON.stringify(pub.commands);
+      assert.ok(cmdJson.includes(expectedStable));
+      assert.equal(cmdJson.includes("versions"), false);
+      assert.equal(pub.caCertPath.includes("versions"), false);
+    } finally {
+      fs.rmSync(tmpCaDir, { recursive: true, force: true });
     }
   });
 });

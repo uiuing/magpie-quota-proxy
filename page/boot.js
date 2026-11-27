@@ -144,7 +144,12 @@
   if (service) {
     let targetService = service;
     try {
-      targetService = applyParams(new URL(service, location.href));
+      const u = new URL(service, location.href);
+      u.searchParams.set("via", "service");
+      if (u.origin === location.origin) {
+        u.searchParams.set("boot", location.href);
+      }
+      targetService = applyParams(u);
     } catch { /* fallback */ }
     armTimeout(port);
     location.replace(targetService);

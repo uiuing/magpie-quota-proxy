@@ -29,9 +29,18 @@ console.log(`[magpie-quota-proxy] CA cert:      ${ca.caCertPath}`);
 console.log(`[magpie-quota-proxy] CA SHA-256:   ${ca.sha256}`);
 console.log(`[magpie-quota-proxy] CA trusted:   ${ca.trust.trusted ? "yes" : "no"} (${ca.trust.status})`);
 
+let shuttingDown = false;
 const shutdown = async () => {
-  await info.close();
-  process.exit(0);
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const forceExit = setTimeout(() => process.exit(0), 3000);
+  if (typeof forceExit.unref === "function") forceExit.unref();
+  try {
+    await info.close();
+  } finally {
+    clearTimeout(forceExit);
+    process.exit(0);
+  }
 };
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
