@@ -1,0 +1,66 @@
+{
+  "name": "magpie-quota-proxy",
+  "version": "0.1.0",
+  "description": "Magpie 插件：极窄范围本地额度代理，让 Orca 等支持代理的客户端直接展示 Magpie 指定账号或账号池汇总额度。",
+  "type": "module",
+  "main": "./index.mjs",
+  "scripts": {
+    "start": "bun serve.mjs",
+    "test": "bun test",
+    "test:node": "node --test --test-timeout=20000"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/uiuing/magpie-quota-proxy.git"
+  },
+  "homepage": "https://github.com/uiuing/magpie-quota-proxy#readme",
+  "bugs": {
+    "url": "https://github.com/uiuing/magpie-quota-proxy/issues"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "magpie-page",
+    "opencode-plugin",
+    "orca",
+    "quota",
+    "proxy",
+    "usage"
+  ],
+  "license": "MIT",
+  "files": [
+    "index.mjs",
+    "serve.mjs",
+    "lib",
+    "page",
+    "README.md",
+    "LICENSE"
+  ],
+  "magpie": {
+    "name": "Quota Proxy",
+    "summary": {
+      "en": "Replace single-account quota displays in Orca and other proxy-capable clients with Magpie's selected accounts or pooled multi-account quotas",
+      "zh": "将 Orca 等支持代理客户端的单账号额度展示替换为 Magpie 指定账号或账号池汇总额度，解决账号池无法展示额度的问题"
+    },
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0Ij48cmVjdCB3aWR0aD0iNjQiIGhlaWdodD0iNjQiIHJ4PSIxNCIgZmlsbD0iIzBmMTcyYSIvPjxwYXRoIGQ9Ik0zMiAxNEw0OCAyMHYxMWMwIDExLTcgMTkuNS0xNiAyMy05LTMuNS0xNi0xMi0xNi0yM1YyMGwxNi02eiIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMzhiZGY4IiBzdHJva2Utd2lkdGg9IjMuNSIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIvPjxwYXRoIGQ9Ik0yNCAzMmgxNm0tMTAgLTYgNiA2LTYgNiIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjN2RkM2ZjIiBzdHJva2Utd2lkdGg9IjMuNSIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+PC9zdmc+",
+    "options": {
+      "port": 3479,
+      "refreshMode": "kept",
+      "fallbackUpstreamOnEmpty": true
+    },
+    "page": {
+      "title": "Quota Proxy",
+      "titles": {
+        "zh": "额度代理",
+        "zh-TW": "額度代理",
+        "en": "Quota Proxy"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg",
+      "service": {
+        "port": 3479,
+        "option": "port"
+      }
+    }
+  }
+}
