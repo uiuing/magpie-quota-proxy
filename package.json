@@ -1,6 +1,6 @@
 {
   "name": "magpie-quota-proxy",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Magpie 插件：极窄范围本地额度代理，让 Orca 等支持代理的客户端直接展示 Magpie 指定账号或账号池汇总额度。",
   "type": "module",
   "main": "./index.mjs",
