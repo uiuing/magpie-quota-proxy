@@ -39,11 +39,17 @@ import {
 import { createMagpieFetcher } from "../lib/fetcher.mjs";
 import { generatePacScript } from "../lib/server.mjs";
 import {
+  annotateAccountWindows,
+  classifyWindow,
   clusterResetWaves,
+  evaluateWindowBlocking,
+  extractWindowScope,
   getEffectiveWindowUsedPercent,
   inferWindowSpanMs,
   isHeldByLongerWindow,
   isStaleWindow,
+  isWindowExhausted,
+  shouldSuppressBlockedReset,
   summarizeProviderQuotas,
 } from "../lib/pool.mjs";
 import { connectViaSocks5Proxy, createSafeDnsLookup, shouldBypassUpstream } from "../lib/proxy.mjs";
@@ -2512,5 +2518,814 @@ describe("protocol, pooling, config, and UI edge cases", () => {
     assert.ok(getEl("saveToast").className.includes("warn"));
     assert.ok(getEl("saveToast").textContent.includes("4567"));
     assert.ok(getEl("saveToast").textContent.includes("failed to sync"));
+  });
+});
+
+describe("cross-provider longer-window blocking and reset filtering", () => {
+  it("parses arbitrary structured and text window spans and extracts unified scopes without false positives", () => {
+    assert.equal(inferWindowSpanMs({ name: "custom", limit_window_seconds: 10800 }), 3 * 3_600_000);
+    assert.equal(inferWindowSpanMs({ name: "custom", windowSeconds: 43200 }), 12 * 3_600_000);
+    assert.equal(inferWindowSpanMs({ name: "custom", durationMs: 900_000 }), 900_000);
+    assert.equal(inferWindowSpanMs({ name: "Gemini", window: "5h" }), 5 * 3_600_000);
+    assert.equal(inferWindowSpanMs({ name: "Gemini", period: "weekly" }), 7 * 86_400_000);
+    assert.equal(inferWindowSpanMs({ name: "15m" }), 15 * 60_000);
+    assert.equal(inferWindowSpanMs({ name: "3 hours" }), 3 * 3_600_000);
+    assert.equal(inferWindowSpanMs({ name: "12h" }), 12 * 3_600_000);
+    assert.equal(inferWindowSpanMs({ name: "2 weeks" }), 14 * 86_400_000);
+    assert.equal(inferWindowSpanMs({ name: "1 month" }), 30 * 86_400_000);
+    assert.equal(inferWindowSpanMs({ name: "Hourly" }), 3_600_000);
+
+    // Model names, uppercase megabyte/million suffixes, decimals, and hyphenated short tokens must not match
+    for (const nonDuration of [
+      "gemini-2.5-pro",
+      "deepseek-v4.1-flash tokens (est.)",
+      "100M tokens",
+      "1M",
+      "1M context",
+      "2M window",
+      "100M",
+      "o3-mini",
+      "claude-3-5-haiku",
+      "gpt-5-m",
+      "model-3-d",
+      "model-2-h",
+      "tier-1-w",
+      "stable-3d",
+      "2.5h",
+      "0.5h",
+      "2.5 hours",
+      "1.30d",
+      "5-h",
+    ]) {
+      assert.equal(inferWindowSpanMs({ name: nonDuration }), 0, `expected 0 span for ${nonDuration}`);
+    }
+
+    // Non-quota decorative/balance windows always yield 0 span
+    assert.equal(inferWindowSpanMs({ name: "5 hours", text: "note" }), 0);
+    assert.equal(inferWindowSpanMs({ name: "5 hours", unlimited: true }), 0);
+    assert.equal(inferWindowSpanMs({ name: "5 hours", balance: 42 }), 0);
+
+    // classifyWindow prioritizes positive spanMs over name regexes and filters pure-period scopes
+    const session24h = classifyWindow({ name: "Session · 24h" });
+    assert.equal(session24h.spanMs, 24 * 3_600_000);
+    assert.equal(session24h.isFiveHour, false);
+    assert.equal(session24h.modelScope, "");
+    assert.equal(extractWindowScope("Session · 24h"), null);
+
+    const structured3h = classifyWindow({ name: "5 hours", limit_window_seconds: 10800 });
+    assert.equal(structured3h.spanMs, 3 * 3_600_000);
+    assert.equal(structured3h.isFiveHour, false);
+
+    // Unified scope extraction across periods including +, (), /, and non-ASCII names
+    assert.equal(extractWindowScope("Gemini · 5 hours"), "Gemini");
+    assert.equal(extractWindowScope("Gemini · 7 days"), "Gemini");
+    assert.equal(extractWindowScope("Claude + GPT · 5 hours"), "Claude + GPT");
+    assert.equal(extractWindowScope("Gemini (Pro) · 7 days"), "Gemini (Pro)");
+    assert.equal(extractWindowScope("Claude/GPT · 5 hours"), "Claude/GPT");
+    assert.equal(extractWindowScope("中文模型池 · 7 days"), "中文模型池");
+    assert.equal(extractWindowScope("24h · gemini-2.5-pro"), "gemini-2.5-pro");
+    assert.equal(extractWindowScope("All models · 7 days"), null);
+    assert.equal(extractWindowScope("5 hours · All"), null);
+    assert.equal(extractWindowScope("5-hour"), null);
+    assert.equal(extractWindowScope("7-day"), null);
+  });
+
+  it("filters weekly-exhausted 5h resets in mixed pools while preserving earliest non-exhausted waves", () => {
+    const tPlus20m = new Date(NOW + 20 * 60_000).toISOString();
+    const tPlus55m = new Date(NOW + 55 * 60_000).toISOString();
+    const tPlus8h = new Date(NOW + 8 * 3_600_000).toISOString();
+    const tPlus5d = new Date(NOW + 5 * 86_400_000).toISOString();
+
+    const mixedQuotas = [
+      // Account 1: 5h exhausted (+55m), weekly still available (87% left)
+      {
+        provider: "claude",
+        plan: "pro",
+        windows: [
+          { name: "5 hours", used: 100, remaining: 0, resetsAt: tPlus55m },
+          { name: "7 days", used: 13, remaining: 87, resetsAt: tPlus5d },
+        ],
+      },
+      // Account 2: weekly exhausted (+8h), raw 5h resets earlier (+20m) -> must be suppressed
+      {
+        provider: "claude",
+        plan: "pro",
+        windows: [
+          { name: "5 hours", used: 46, remaining: 54, resetsAt: tPlus20m },
+          { name: "7 days", used: 100, remaining: 0, resetsAt: tPlus8h },
+        ],
+      },
+    ];
+
+    const earliest = summarizeProviderQuotas(mixedQuotas, NOW, { resetStrategy: "earliest" });
+    const w5e = earliest.windows.find((w) => w.name === "5 hours");
+    const w7e = earliest.windows.find((w) => w.name === "7 days");
+    assert.equal(w5e.used, 100);
+    assert.equal(w5e.remaining, 0);
+    assert.equal(w5e.held, 1);
+    assert.equal(w5e.resetsAt, tPlus55m);
+    assert.equal(w7e.used, 56.5);
+    assert.equal(w7e.resetsAt, tPlus8h);
+
+    // Non-exhausted account (used > 0, not blocked) continues to participate under earliest
+    const tPlus10m = new Date(NOW + 10 * 60_000).toISOString();
+    const withPartial = [
+      ...mixedQuotas,
+      {
+        provider: "claude",
+        plan: "pro",
+        windows: [
+          { name: "5 hours", used: 20, remaining: 80, resetsAt: tPlus10m },
+          { name: "7 days", used: 20, remaining: 80, resetsAt: tPlus5d },
+        ],
+      },
+    ];
+    const partialSum = summarizeProviderQuotas(withPartial, NOW, { resetStrategy: "earliest" });
+    const w5p = partialSum.windows.find((w) => w.name === "5 hours");
+    assert.equal(w5p.resetsAt, tPlus10m);
+    assert.equal(w5p.held, 1);
+  });
+
+  it("omits short-window reset time across Claude, Codex, and Antigravity when all accounts are weekly-exhausted", () => {
+    const tPlus30m = new Date(NOW + 30 * 60_000).toISOString();
+    const tPlus2h = new Date(NOW + 2 * 3_600_000).toISOString();
+    const tPlus8h = new Date(NOW + 8 * 3_600_000).toISOString();
+    const tPlus3d = new Date(NOW + 3 * 86_400_000).toISOString();
+
+    // 1. Claude pool (all 7d = 100%)
+    const claudeRaw = [
+      {
+        provider: "claude",
+        user: "a1",
+        windows: [
+          { name: "5 hours", used: 20, resetsAt: tPlus30m },
+          { name: "7 days", used: 100, resetsAt: tPlus8h },
+        ],
+      },
+      {
+        provider: "claude",
+        user: "a2",
+        windows: [
+          { name: "5 hours", used: 100, resetsAt: tPlus2h },
+          { name: "7 days", used: 100, resetsAt: tPlus3d },
+        ],
+      },
+    ];
+    const claudeSnap = buildProviderSnapshotForProvider(
+      claudeRaw,
+      null,
+      "claude",
+      { enabledProviders: { claude: true }, pooledResetStrategy: "earliest" },
+      NOW,
+    );
+    assert.equal(claudeSnap.payload.five_hour.utilization, 100);
+    assert.equal(claudeSnap.payload.five_hour.resets_at, null);
+    assert.equal(claudeSnap.payload.seven_day.utilization, 100);
+    assert.equal(claudeSnap.payload.seven_day.resets_at, tPlus8h);
+
+    // Direct single-account Claude payload builder applies the same blocking rule
+    const directClaude = buildClaudeUsagePayload(claudeRaw[0], NOW);
+    assert.equal(directClaude.five_hour.utilization, 100);
+    assert.equal(directClaude.five_hour.resets_at, null);
+    assert.equal(directClaude.seven_day.resets_at, tPlus8h);
+
+    // 2. Codex pool (all secondary 7d = 100%)
+    const codexRaw = [
+      {
+        provider: "codex",
+        user: "c1",
+        plan: "ChatGPT Plus",
+        windows: [
+          { name: "5 hours", used: 30, resetsAt: tPlus30m },
+          { name: "7 days", used: 100, resetsAt: tPlus8h },
+        ],
+      },
+    ];
+    const codexSnap = buildProviderSnapshotForProvider(
+      codexRaw,
+      null,
+      "codex",
+      { enabledProviders: { codex: true }, pooledResetStrategy: "earliest" },
+      NOW,
+    );
+    assert.equal(codexSnap.payload.rate_limit.limit_reached, true);
+    assert.equal(codexSnap.payload.rate_limit.allowed, false);
+    assert.equal(codexSnap.payload.rate_limit.primary_window.used_percent, 100);
+    assert.equal("reset_at" in codexSnap.payload.rate_limit.primary_window, false);
+    assert.equal("reset_after_seconds" in codexSnap.payload.rate_limit.primary_window, false);
+    assert.equal(
+      codexSnap.payload.rate_limit.secondary_window.reset_at,
+      Math.floor(Date.parse(tPlus8h) / 1000),
+    );
+    assert.equal(codexSnap.payload.rate_limit.secondary_window.reset_after_seconds, 8 * 3600);
+
+    // Direct single-account Codex call matches pooled output
+    const directCodex = buildCodexUsagePayload(codexRaw[0], NOW);
+    assert.equal(directCodex.rate_limit.primary_window.used_percent, 100);
+    assert.equal("reset_at" in directCodex.rate_limit.primary_window, false);
+    assert.equal("reset_after_seconds" in directCodex.rate_limit.primary_window, false);
+
+    // 3. Antigravity multi-pool isolation (even without explicit `pool` field)
+    const agyRaw = [
+      {
+        provider: "antigravity",
+        user: "ag1",
+        windows: [
+          { name: "Gemini · 5 hours", used: 15, resetsAt: tPlus30m },
+          { name: "Gemini · 7 days", used: 100, resetsAt: tPlus8h },
+          { name: "Claude & GPT · 5 hours", used: 25, resetsAt: tPlus2h },
+          { name: "Claude & GPT · 7 days", used: 40, resetsAt: tPlus3d },
+        ],
+      },
+    ];
+    const agySnap = buildProviderSnapshotForProvider(
+      agyRaw,
+      null,
+      "antigravity",
+      { enabledProviders: { antigravity: true }, pooledResetStrategy: "earliest" },
+      NOW,
+    );
+    const gem5 = agySnap.payload.buckets.find((b) => b.bucketId === "gemini-5h");
+    const gem7 = agySnap.payload.buckets.find((b) => b.bucketId === "gemini-weekly");
+    const third5 = agySnap.payload.buckets.find((b) => b.bucketId === "3p-5h");
+    assert.equal(gem5.remainingFraction, 0);
+    assert.equal("resetTime" in gem5, false);
+    assert.equal(gem7.remainingFraction, 0);
+    assert.equal(gem7.resetTime, tPlus8h);
+    assert.equal(third5.remainingFraction, 0.75);
+    assert.equal(third5.resetTime, tPlus2h);
+  });
+
+  it("handles earlier blocker reset, missing blocker resetsAt, stale-but-held cache, and float exhaustion tolerance", () => {
+    const tPast = new Date(NOW - 30 * 60_000).toISOString();
+    const tPlus90m = new Date(NOW + 90 * 60_000).toISOString();
+    const tPlus210m = new Date(NOW + 210 * 60_000).toISOString();
+    const tPlus3d = new Date(NOW + 3 * 86_400_000).toISOString();
+
+    // 1. Earlier weekly reset (+1.5h) than 5h reset (+3.5h):
+    // 1a. 5h partially used (40%) -> currently blocked (100% used) AND +3.5h suppressed
+    const partialEarlier = summarizeProviderQuotas(
+      [
+        {
+          provider: "claude",
+          windows: [
+            { name: "5 hours", used: 40, resetsAt: tPlus210m },
+            { name: "7 days", used: 100, resetsAt: tPlus90m },
+          ],
+        },
+      ],
+      NOW,
+      { resetStrategy: "earliest" },
+    );
+    const w5a = partialEarlier.windows.find((w) => w.name === "5 hours");
+    assert.equal(w5a.held, 1);
+    assert.equal(w5a.used, 100);
+    assert.equal(w5a.resetsAt, undefined);
+
+    // 1b. 5h also 100% exhausted (+3.5h) while 7d resets at +1.5h -> +3.5h is the true unlock time, kept!
+    const bothExhaustedEarlier = summarizeProviderQuotas(
+      [
+        {
+          provider: "claude",
+          windows: [
+            { name: "5 hours", used: 100, resetsAt: tPlus210m },
+            { name: "7 days", used: 100, resetsAt: tPlus90m },
+          ],
+        },
+      ],
+      NOW,
+      { resetStrategy: "earliest" },
+    );
+    const w5b = bothExhaustedEarlier.windows.find((w) => w.name === "5 hours");
+    assert.equal(w5b.held, 1);
+    assert.equal(w5b.used, 100);
+    assert.equal(w5b.resetsAt, tPlus210m);
+
+    // Ensure buildProviderSnapshotForProvider does NOT double-suppress the physical exception
+    const snapException = buildProviderSnapshotForProvider(
+      [
+        {
+          provider: "claude",
+          user: "u1",
+          windows: [
+            { name: "5 hours", used: 100, resetsAt: tPlus210m },
+            { name: "7 days", used: 100, resetsAt: tPlus90m },
+          ],
+        },
+        {
+          provider: "claude",
+          user: "u2",
+          windows: [
+            { name: "5 hours", used: 10, resetsAt: tPlus90m },
+            { name: "7 days", used: 100, resetsAt: tPlus3d },
+          ],
+        },
+      ],
+      null,
+      "claude",
+      { enabledProviders: { claude: true }, pooledResetStrategy: "latest" },
+      NOW,
+    );
+    assert.equal(snapException.payload.five_hour.resets_at, tPlus210m);
+    assert.equal(snapException.payload.seven_day.resets_at, tPlus3d);
+
+    // 2. Exhausted longer window with missing resetsAt still blocks and suppresses 5h reset
+    const missingBlockerReset = summarizeProviderQuotas(
+      [
+        {
+          provider: "claude",
+          windows: [
+            { name: "5 hours", used: 25, resetsAt: tPlus210m },
+            { name: "7 days", used: 100 },
+          ],
+        },
+      ],
+      NOW,
+      { resetStrategy: "earliest" },
+    );
+    const w5Missing = missingBlockerReset.windows.find((w) => w.name === "5 hours");
+    assert.equal(w5Missing.held, 1);
+    assert.equal(w5Missing.used, 100);
+    assert.equal(w5Missing.resetsAt, undefined);
+    assert.equal(
+      evaluateWindowBlocking(
+        [
+          { name: "5 hours", used: 25, resetsAt: tPlus210m },
+          { name: "7 days", used: 100 },
+        ],
+        { name: "5 hours", used: 25, resetsAt: tPlus210m },
+        NOW,
+      ).blockerResetUnknown,
+      true,
+    );
+
+    // 3. Stale cached 5h + fresh exhausted 7d stays in denominator at 100% (never inflates pool)
+    const staleHeldSum = summarizeProviderQuotas(
+      [
+        {
+          provider: "claude",
+          windows: [
+            { name: "5 hours", used: 0 },
+            { name: "7 days", used: 20, resetsAt: tPlus3d },
+          ],
+        },
+        {
+          provider: "claude",
+          asOf: tPast,
+          windows: [
+            { name: "5 hours", used: 80, resetsAt: tPast },
+            { name: "7 days", used: 100, resetsAt: tPlus3d },
+          ],
+        },
+      ],
+      NOW,
+      { resetStrategy: "earliest" },
+    );
+    const w5StaleHeld = staleHeldSum.windows.find((w) => w.name === "5 hours");
+    assert.equal(w5StaleHeld.accounts, 2);
+    assert.equal(w5StaleHeld.stale, 0);
+    assert.equal(w5StaleHeld.held, 1);
+    assert.equal(w5StaleHeld.used, 50);
+    assert.equal(w5StaleHeld.resetsAt, undefined);
+
+    // Stale 7d (resetsAt in past) must NOT block 5h
+    const staleBlocker = evaluateWindowBlocking(
+      {
+        asOf: tPast,
+        windows: [
+          { name: "5 hours", used: 20, resetsAt: tPlus210m },
+          { name: "7 days", used: 100, resetsAt: tPast },
+        ],
+      },
+      { name: "5 hours", used: 20, resetsAt: tPlus210m },
+      NOW,
+    );
+    assert.equal(staleBlocker.blocked, false);
+
+    // 4. Floating-point exhaustion tolerance and explicit remaining === 0
+    assert.equal(isWindowExhausted({ name: "7 days", used: 99.9999999 }), true);
+    assert.equal(isWindowExhausted({ name: "7 days", used: 99.9, remaining: 0 }), true);
+    assert.equal(isWindowExhausted({ name: "7 days", amount: 9.9999999, limit: 10 }), true);
+    assert.equal(isWindowExhausted({ name: "7 days", used: 99.5, remaining: 0.5 }), false);
+    const floatHeld = summarizeProviderQuotas(
+      [
+        {
+          provider: "claude",
+          windows: [
+            { name: "5 hours", used: 10, resetsAt: tPlus90m },
+            { name: "7 days", used: 99.9999999, resetsAt: tPlus3d },
+          ],
+        },
+      ],
+      NOW,
+    );
+    assert.equal(floatHeld.windows.find((w) => w.name === "5 hours").held, 1);
+    assert.equal(floatHeld.windows.find((w) => w.name === "5 hours").resetsAt, undefined);
+  });
+
+  it("supports multi-tier chains (30d -> 7d -> 5h), overall-to-scoped same-period blocking, and zero interference on Gemini CLI & Grok", () => {
+    const t5h = new Date(NOW + 2 * 3_600_000).toISOString();
+    const t7d = new Date(NOW + 4 * 86_400_000).toISOString();
+    const t30d = new Date(NOW + 15 * 86_400_000).toISOString();
+    const t24h = new Date(NOW + 18 * 3_600_000).toISOString();
+
+    // 1. 3-tier chain: exhausted 30d blocks both 7d and 5h
+    const chainSum = summarizeProviderQuotas(
+      [
+        {
+          provider: "codex",
+          windows: [
+            { name: "5 hours", used: 15, resetsAt: t5h },
+            { name: "7 days", used: 30, resetsAt: t7d },
+            { name: "30 days", used: 100, resetsAt: t30d },
+          ],
+        },
+      ],
+      NOW,
+      { resetStrategy: "earliest" },
+    );
+    const c5 = chainSum.windows.find((w) => w.name === "5 hours");
+    const c7 = chainSum.windows.find((w) => w.name === "7 days");
+    const c30 = chainSum.windows.find((w) => w.name === "30 days");
+    assert.equal(c5.held, 1);
+    assert.equal(c5.used, 100);
+    assert.equal(c5.resetsAt, undefined);
+    assert.equal(c7.held, 1);
+    assert.equal(c7.used, 100);
+    assert.equal(c7.resetsAt, undefined);
+    assert.equal(c30.held, 0);
+    assert.equal(c30.used, 100);
+    assert.equal(c30.resetsAt, t30d);
+
+    // 2. Overall 7d exhausted blocks same-period scoped "7 days · Sonnet"
+    const scopedSum = summarizeProviderQuotas(
+      [
+        {
+          provider: "claude",
+          windows: [
+            { name: "5 hours", used: 10, resetsAt: t5h },
+            { name: "7 days", used: 100, resetsAt: t7d },
+            { name: "7 days · Sonnet", used: 20, resetsAt: t7d },
+          ],
+        },
+      ],
+      NOW,
+      { resetStrategy: "earliest" },
+    );
+    const sSonnet = scopedSum.windows.find((w) => w.name === "7 days · Sonnet");
+    assert.equal(sSonnet.held, 1);
+    assert.equal(sSonnet.used, 100);
+    assert.equal(sSonnet.resetsAt, undefined);
+
+    // 3. Gemini CLI per-model buckets remain strictly isolated
+    const gemSnap = buildProviderSnapshotForProvider(
+      [
+        {
+          provider: "gemini",
+          user: "g1",
+          windows: [
+            { name: "gemini-2.5-pro", model: "gemini-2.5-pro", used: 100, resetsAt: t24h },
+            { name: "gemini-2.5-flash", model: "gemini-2.5-flash", used: 10, resetsAt: t24h },
+          ],
+        },
+      ],
+      null,
+      "gemini",
+      { enabledProviders: { gemini: true }, pooledResetStrategy: "earliest" },
+      NOW,
+    );
+    assert.equal(
+      gemSnap.payload.buckets.find((b) => b.modelId === "gemini-2.5-pro").remainingFraction,
+      0,
+    );
+    assert.equal(
+      gemSnap.payload.buckets.find((b) => b.modelId === "gemini-2.5-pro").resetTime,
+      t24h,
+    );
+    assert.equal(
+      gemSnap.payload.buckets.find((b) => b.modelId === "gemini-2.5-flash").remainingFraction,
+      0.9,
+    );
+
+    // 4. Grok single-window billing payload remains unaffected
+    const grokSnap = buildProviderSnapshotForProvider(
+      [
+        {
+          provider: "grok",
+          user: "x1",
+          windows: [{ name: "7 days", used: 100, resetsAt: t7d }],
+        },
+      ],
+      null,
+      "grok",
+      { enabledProviders: { grok: true }, pooledResetStrategy: "earliest" },
+      NOW,
+    );
+    assert.equal(grokSnap.payload.config.creditUsagePercent, 100);
+    assert.equal(grokSnap.payload.config.currentPeriod.end, t7d);
+  });
+
+  it("annotates held account windows and hides suppressed short-window countdowns in Control UI", async () => {
+    const nowReal = Date.now();
+    const tPlus55m = new Date(nowReal + 55 * 60_000).toISOString();
+    const tPlus90m = new Date(nowReal + 90 * 60_000).toISOString();
+    const tPlus210m = new Date(nowReal + 210 * 60_000).toISOString();
+    const tPlus3d = new Date(nowReal + 3 * 86_400_000).toISOString();
+
+    const rawQuotas = [
+      {
+        provider: "claude",
+        user: "held@example.com",
+        plan: "pro",
+        windows: [
+          { name: "5 hours", used: 46, remaining: 54, resetsAt: tPlus55m },
+          { name: "7 days", used: 100, remaining: 0, resetsAt: tPlus3d },
+        ],
+      },
+      {
+        provider: "claude",
+        user: "exception@example.com",
+        plan: "pro",
+        windows: [
+          { name: "5 hours", used: 100, remaining: 0, resetsAt: tPlus210m },
+          { name: "7 days", used: 100, remaining: 0, resetsAt: tPlus90m },
+        ],
+      },
+    ];
+
+    const annotated = annotateAccountWindows(rawQuotas[0], nowReal);
+    assert.equal(annotated[0].held, true);
+    assert.equal(annotated[0].effectiveRemaining, 0);
+    assert.equal(annotated[0].displayResetsAt, null);
+    assert.equal(annotated[1].held, undefined);
+
+    const { proxyAccounts } = classifyMagpieQuotas(rawQuotas, null, { lang: "en" });
+    const providers = buildProviderPoolSnapshots(
+      proxyAccounts,
+      { enabledProviders: { claude: true }, pooledResetStrategy: "earliest" },
+      nowReal,
+    );
+
+    const html = renderUiHtml({ uiToken: "ui-held-test" });
+    assert.ok(html.includes(".win-chip.held"));
+    const scriptMatch = html.match(/<script>\n([\s\S]*?)\n<\/script>/);
+    assert.ok(scriptMatch);
+
+    const makeEl = () => ({
+      textContent: "",
+      innerHTML: "",
+      value: "",
+      checked: false,
+      disabled: false,
+      hidden: false,
+      open: false,
+      className: "",
+      dataset: {},
+      style: { setProperty() {} },
+      classList: { toggle() {}, remove() {}, add() {} },
+      addEventListener() {},
+      querySelectorAll() {
+        return [];
+      },
+    });
+    const elements = new Map();
+    const getEl = (id) => {
+      if (!elements.has(id)) elements.set(id, makeEl());
+      return elements.get(id);
+    };
+
+    const statusPayload = {
+      port: 3479,
+      proxyUrl: "http://127.0.0.1:3479",
+      pacUrl: "http://127.0.0.1:3479/proxy.pac",
+      lang: "en",
+      autoLang: "en",
+      resolvedMagpieUrl: "http://127.0.0.1:3425",
+      config: toPublicConfig({ ...defaultConfig(), enabledProviders: { ...defaultConfig().enabledProviders, claude: true }, pooledResetStrategy: "earliest" }),
+      magpieError: "",
+      ca: { sha256: "AA:BB", caCertPath: "/tmp/ca.crt", platform: "darwin", trust: { trusted: true, status: "trusted" }, commands: { macos: { install: "i", uninstall: "u" } } },
+      providers,
+      activity: [],
+      stats: { interceptedCount: 0, passthroughEmptyCount: 0, directCount: 0 },
+    };
+
+    const ctx = vm.createContext({
+      console,
+      setTimeout,
+      clearTimeout,
+      URL,
+      URLSearchParams,
+      Date,
+      Math,
+      Number,
+      String,
+      Boolean,
+      Array,
+      Object,
+      Set,
+      Map,
+      JSON,
+      Promise,
+      atob: (s) => Buffer.from(s, "base64").toString("binary"),
+      navigator: { language: "en-US" },
+      location: { search: "", href: "http://127.0.0.1:3479/", origin: "http://127.0.0.1:3479", hostname: "127.0.0.1", port: "3479", protocol: "http:", replace() {}, reload() {} },
+      matchMedia: () => ({ matches: false }),
+      document: {
+        documentElement: { lang: "en", dataset: {}, style: { setProperty() {} } },
+        title: "",
+        getElementById: getEl,
+        querySelectorAll: () => [],
+      },
+      fetch: async () => ({ ok: true, status: 200, json: async () => statusPayload }),
+      window: null,
+      parent: null,
+    });
+    ctx.window = ctx;
+    ctx.parent = ctx;
+    ctx.addEventListener = () => {};
+
+    vm.runInContext(scriptMatch[1], ctx);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const rendered = getEl("providersWrap").innerHTML;
+    assert.ok(html.includes(".acct-row.dim .win-chip.held"));
+    // Account 1 (weekly exhausted, 5h resets earlier): dimmed chip with escaped tooltip, 0% left, and NO 5h countdown
+    assert.ok(
+      rendered.includes('<span class="win-chip held" title="Held by 7 days">5 hours 0% left</span>'),
+    );
+    assert.equal(rendered.includes("5 hours 54% left"), false);
+    // Account 2 (weekly resets in 1.5h, 5h also 100% resets in 3.5h): dimmed chip keeps 3.5h countdown
+    assert.ok(
+      rendered.includes(
+        '<span class="win-chip held" title="Held by 7 days">5 hours 0% left · in 3.5h</span>',
+      ),
+    );
+  });
+
+  it("aligns partial or different-case pool names, isolates special-char pools, and separates same-name structured multi-period windows", () => {
+    const t5h = new Date(NOW + 2 * 3_600_000).toISOString();
+    const t7d = new Date(NOW + 4 * 86_400_000).toISOString();
+
+    // 1. Case-insensitive pool match ("Gemini" vs "gemini")
+    const caseWins = [
+      { name: "5 hours", pool: "gemini", used: 20, resetsAt: t5h },
+      { name: "7 days", pool: "Gemini", used: 100, resetsAt: t7d },
+    ];
+    assert.equal(evaluateWindowBlocking(caseWins, caseWins[0], NOW).blocked, true);
+
+    // 2. Single-sided pool alignment in both directions, while keeping unrelated pools & global isolated
+    const blockerHasPool = [
+      { name: "Gemini · 5 hours", used: 20, resetsAt: t5h },
+      { name: "Gemini · 7 days", pool: "Gemini", used: 100, resetsAt: t7d },
+      { name: "Claude & GPT · 5 hours", used: 20, resetsAt: t5h },
+      { name: "5 hours", used: 20, resetsAt: t5h },
+    ];
+    assert.equal(evaluateWindowBlocking(blockerHasPool, blockerHasPool[0], NOW).blocked, true);
+    assert.equal(evaluateWindowBlocking(blockerHasPool, blockerHasPool[2], NOW).blocked, false);
+    assert.equal(evaluateWindowBlocking(blockerHasPool, blockerHasPool[3], NOW).blocked, false);
+
+    const targetHasPool = [
+      { name: "Gemini · 5 hours", pool: "Gemini", used: 20, resetsAt: t5h },
+      { name: "Gemini · 7 days", used: 100, resetsAt: t7d },
+      { name: "Claude & GPT · 5 hours", pool: "Claude & GPT", used: 20, resetsAt: t5h },
+    ];
+    assert.equal(evaluateWindowBlocking(targetHasPool, targetHasPool[0], NOW).blocked, true);
+    assert.equal(evaluateWindowBlocking(targetHasPool, targetHasPool[2], NOW).blocked, false);
+
+    // Narrower sub-model inside a pool never blocks the pool-less matching pool name
+    const narrowInPool = [
+      { name: "Claude · 5 hours", used: 20, resetsAt: t5h },
+      { name: "7 days · Sonnet", pool: "Claude", used: 100, resetsAt: t7d },
+    ];
+    assert.equal(evaluateWindowBlocking(narrowInPool, narrowInPool[0], NOW).blocked, false);
+
+    // 3. Special-character & non-ASCII pool names without explicit `pool` field stay strictly isolated
+    const specialPools = [
+      { name: "Claude + GPT · 5 hours", used: 25, resetsAt: t5h },
+      { name: "Gemini (Pro) · 7 days", used: 100, resetsAt: t7d },
+      { name: "Claude/GPT · 5 hours", used: 30, resetsAt: t5h },
+      { name: "中文模型池 · 5 hours", used: 10, resetsAt: t5h },
+      { name: "中文模型池 · 7 days", used: 100, resetsAt: t7d },
+    ];
+    assert.equal(evaluateWindowBlocking(specialPools, specialPools[0], NOW).blocked, false);
+    assert.equal(evaluateWindowBlocking(specialPools, specialPools[2], NOW).blocked, false);
+    assert.equal(evaluateWindowBlocking(specialPools, specialPools[3], NOW).blocked, true);
+
+    // 4. Same-name structured multi-period windows stay separated in summarizeProviderQuotas and Antigravity buckets
+    const structuredMulti = [
+      {
+        provider: "antigravity",
+        user: "ag-struct",
+        windows: [
+          { name: "Gemini", window: "5h", used: 20, resetsAt: t5h },
+          { name: "Gemini", window: "weekly", used: 100, resetsAt: t7d },
+          { name: "Claude & GPT", window: "5h", used: 35, resetsAt: t5h },
+          { name: "Claude & GPT", window: "weekly", used: 40, resetsAt: t7d },
+        ],
+      },
+    ];
+    const structSum = summarizeProviderQuotas(structuredMulti, NOW, { resetStrategy: "earliest" });
+    assert.equal(structSum.windows.length, 4);
+    const agSnap = buildProviderSnapshotForProvider(
+      structuredMulti,
+      null,
+      "antigravity",
+      { enabledProviders: { antigravity: true }, pooledResetStrategy: "earliest" },
+      NOW,
+    );
+    const gem5 = agSnap.payload.buckets.find((b) => b.bucketId === "gemini-5h");
+    const gem7 = agSnap.payload.buckets.find((b) => b.bucketId === "gemini-weekly");
+    const third5 = agSnap.payload.buckets.find((b) => b.bucketId === "3p-5h");
+    const third7 = agSnap.payload.buckets.find((b) => b.bucketId === "3p-weekly");
+    assert.ok(gem5 && gem7 && third5 && third7);
+    assert.equal(gem5.window, "5h");
+    assert.equal(gem5.remainingFraction, 0);
+    assert.equal("resetTime" in gem5, false);
+    assert.equal(gem7.window, "weekly");
+    assert.equal(gem7.resetTime, t7d);
+    assert.equal(third5.remainingFraction, 0.65);
+    assert.equal(third5.resetTime, t5h);
+    assert.equal(third7.remainingFraction, 0.6);
+
+    // Same period across accounts (text name vs structured windowSeconds) still pools into one bucket
+    const mergedSameSpan = summarizeProviderQuotas(
+      [
+        { provider: "claude", windows: [{ name: "5 hours", used: 20, resetsAt: t5h }] },
+        {
+          provider: "claude",
+          windows: [{ name: "5 hours", windowSeconds: 18000, used: 60, resetsAt: t5h }],
+        },
+      ],
+      NOW,
+    );
+    assert.equal(mergedSameSpan.windows.length, 1);
+    assert.equal(mergedSameSpan.windows[0].accounts, 2);
+    assert.equal(mergedSameSpan.windows[0].used, 40);
+  });
+
+  it("preserves resetCoverageComplete under latest/when-aligned, applies relative counting tolerance, and clamps sub-second Codex spans", () => {
+    const tPlus55m = new Date(NOW + 55 * 60_000).toISOString();
+    const tPlus57m = new Date(NOW + 57 * 60_000).toISOString();
+    const tPlus90m = new Date(NOW + 90 * 60_000).toISOString();
+    const tPlus210m = new Date(NOW + 210 * 60_000).toISOString();
+    const tPlus3d = new Date(NOW + 3 * 86_400_000).toISOString();
+
+    // 1. Mixed pool under `latest` and `when-aligned`: held account without 5h resetsAt must not poison unclockedUsedCount
+    const mixedForStrategies = [
+      {
+        provider: "claude",
+        windows: [
+          { name: "5 hours", used: 100, resetsAt: tPlus55m },
+          { name: "7 days", used: 20, resetsAt: tPlus3d },
+        ],
+      },
+      {
+        provider: "claude",
+        windows: [
+          { name: "5 hours", used: 80, resetsAt: tPlus57m },
+          { name: "7 days", used: 30, resetsAt: tPlus3d },
+        ],
+      },
+      {
+        provider: "claude",
+        windows: [
+          { name: "5 hours", used: 0 },
+          { name: "7 days", used: 100, resetsAt: tPlus3d },
+        ],
+      },
+    ];
+    const latestSum = summarizeProviderQuotas(mixedForStrategies, NOW, {
+      resetStrategy: "latest",
+      resetMergeWindowSecs: 300,
+    });
+    const w5Latest = latestSum.windows.find((w) => w.name === "5 hours");
+    assert.equal(w5Latest.resetCoverageComplete, true);
+    assert.equal(w5Latest.resetsAt, tPlus57m);
+
+    const alignedSum = summarizeProviderQuotas(mixedForStrategies, NOW, {
+      resetStrategy: "when-aligned",
+      resetMergeWindowSecs: 300,
+    });
+    const w5Aligned = alignedSum.windows.find((w) => w.name === "5 hours");
+    assert.equal(w5Aligned.allResetsAligned, true);
+    assert.equal(w5Aligned.resetsAt, tPlus57m);
+
+    // 2. Relative counting exhaustion tolerance and empty-string rejection + unified shouldSuppressBlockedReset
+    assert.equal(isWindowExhausted({ name: "7 days", amount: 999999.5, limit: 1000000 }), true);
+    assert.equal(isWindowExhausted({ name: "7 days", amount: "", limit: 10 }), false);
+    assert.equal(isWindowExhausted({ name: "7 days", used: "" }), false);
+
+    const countingExhaustedWin = { name: "5 hours", amount: 10, limit: 10, resetsAt: tPlus210m };
+    const countingPartialWin = { name: "5 hours", amount: 5, limit: 10, resetsAt: tPlus210m };
+    const earlierBlock = { blocked: true, blockerResetUnknown: false, maxBlockerResetMs: Date.parse(tPlus90m), blockerName: "7 days" };
+    assert.equal(shouldSuppressBlockedReset(countingExhaustedWin, earlierBlock, { stale: false }, NOW), false);
+    assert.equal(shouldSuppressBlockedReset(countingPartialWin, earlierBlock, { stale: false }, NOW), true);
+
+    // 3. Sub-second durationMs never produces limit_window_seconds: 0 in Codex payload
+    const codexSubSec = buildCodexUsagePayload(
+      { windows: [{ name: "burst", durationMs: 200, used: 10, resetsAt: tPlus55m }] },
+      NOW,
+    );
+    assert.equal(codexSubSec.rate_limit.primary_window.limit_window_seconds, 1);
   });
 });

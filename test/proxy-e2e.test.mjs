@@ -3328,4 +3328,127 @@ describe("Real local TLS proxy E2E suite", () => {
       }
     }
   });
+
+  it("filters weekly-exhausted short-window resets end-to-end across Claude, Codex, and Antigravity direct endpoints", async () => {
+    const nowMs = Date.now();
+    const t20m = new Date(nowMs + 20 * 60_000).toISOString();
+    const t55m = new Date(nowMs + 55 * 60_000).toISOString();
+    const t8h = new Date(nowMs + 8 * 3_600_000).toISOString();
+    const t3d = new Date(nowMs + 3 * 86_400_000).toISOString();
+
+    const quotasData = [
+      // Claude mixed pool: a1 has weekly quota (5h=100% +55m), a2 has weekly=0 (5h=46% +20m)
+      {
+        provider: "claude",
+        user: "c1",
+        plan: "pro",
+        windows: [
+          { name: "5 hours", used: 100, remaining: 0, resetsAt: t55m },
+          { name: "7 days", used: 20, remaining: 80, resetsAt: t3d },
+        ],
+      },
+      {
+        provider: "claude",
+        user: "c2",
+        plan: "pro",
+        windows: [
+          { name: "5 hours", used: 46, remaining: 54, resetsAt: t20m },
+          { name: "7 days", used: 100, remaining: 0, resetsAt: t8h },
+        ],
+      },
+      // Codex all-weekly-exhausted pool
+      {
+        provider: "codex",
+        user: "x1",
+        plan: "plus",
+        windows: [
+          { name: "5 hours", used: 25, remaining: 75, resetsAt: t20m },
+          { name: "7 days", used: 100, remaining: 0, resetsAt: t8h },
+        ],
+      },
+      // Antigravity multi-pool: Gemini 7d exhausted, Claude & GPT 7d healthy
+      {
+        provider: "antigravity",
+        user: "ag1",
+        windows: [
+          { name: "Gemini · 5 hours", used: 10, resetsAt: t20m },
+          { name: "Gemini · 7 days", used: 100, resetsAt: t8h },
+          { name: "Claude & GPT · 5 hours", used: 30, resetsAt: t55m },
+          { name: "Claude & GPT · 7 days", used: 40, resetsAt: t3d },
+        ],
+      },
+    ];
+
+    const mockMagpie = http.createServer((req, res) => {
+      if (req.url.startsWith("/v1/magpie/quotas")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ data: quotasData }));
+        return;
+      }
+      if (req.url.startsWith("/v1/magpie/accounts")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ data: [] }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const magpiePort = await listenServer(mockMagpie);
+
+    const inst = await startServer({
+      configDir: null,
+      portOverride: 0,
+      hostOptions: {
+        magpieUrl: `http://127.0.0.1:${magpiePort}`,
+        pooledResetStrategy: "earliest",
+        enabledProviders: { claude: true, codex: true, antigravity: true },
+      },
+    });
+
+    try {
+      const cRes = await localHttpRequest({
+        port: inst.port,
+        method: "GET",
+        reqPath: "/direct/claude/api/oauth/usage",
+      });
+      assert.equal(cRes.statusCode, 200);
+      const cJson = JSON.parse(cRes.body);
+      assert.equal(cJson.five_hour.utilization, 100);
+      assert.equal(cJson.five_hour.resets_at, t55m);
+      assert.equal(cJson.seven_day.resets_at, t8h);
+
+      const xRes = await localHttpRequest({
+        port: inst.port,
+        method: "GET",
+        reqPath: "/direct/codex/backend-api/wham/usage",
+      });
+      assert.equal(xRes.statusCode, 200);
+      const xJson = JSON.parse(xRes.body);
+      assert.equal(xJson.rate_limit.limit_reached, true);
+      assert.equal(xJson.rate_limit.primary_window.used_percent, 100);
+      assert.equal("reset_at" in xJson.rate_limit.primary_window, false);
+      assert.equal("reset_after_seconds" in xJson.rate_limit.primary_window, false);
+      assert.equal(xJson.rate_limit.secondary_window.reset_at, Math.floor(Date.parse(t8h) / 1000));
+
+      const agRes = await localHttpRequest({
+        port: inst.port,
+        method: "POST",
+        reqPath: "/direct/antigravity/v1internal:retrieveUserQuotaSummary",
+        body: "{}",
+      });
+      assert.equal(agRes.statusCode, 200);
+      const agJson = JSON.parse(agRes.body);
+      const gem5 = agJson.buckets.find((b) => b.bucketId === "gemini-5h");
+      const gem7 = agJson.buckets.find((b) => b.bucketId === "gemini-weekly");
+      const third5 = agJson.buckets.find((b) => b.bucketId === "3p-5h");
+      assert.equal(gem5.remainingFraction, 0);
+      assert.equal("resetTime" in gem5, false);
+      assert.equal(gem7.resetTime, t8h);
+      assert.equal(third5.remainingFraction, 0.7);
+      assert.equal(third5.resetTime, t55m);
+    } finally {
+      await inst.close();
+      await closeServer(mockMagpie);
+    }
+  });
 });
