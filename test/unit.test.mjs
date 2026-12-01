@@ -29,6 +29,8 @@ import {
   createConfigStore,
   defaultConfig,
   normalizeConfig,
+  normalizePluginSpecMatch,
+  readPluginPortFromMagpie,
   redactUpstreamProxy,
   syncPluginPortInMagpie,
   toPublicConfig,
@@ -2301,5 +2303,214 @@ describe("protocol, pooling, config, and UI edge cases", () => {
     } finally {
       fs.rmSync(tmpCaDir, { recursive: true, force: true });
     }
+  });
+
+  it("preserves custom quota-proxy.json port against manifest default 3479, syncs explicit plugins.json port, and matches scoped npm specs", () => {
+    // Scoped npm package matching
+    assert.equal(normalizePluginSpecMatch({ spec: "@magpie-community/magpie-quota-proxy" }), true);
+    assert.equal(normalizePluginSpecMatch({ spec: "@magpie-community/magpie-quota-proxy@0.1.2" }), true);
+    assert.equal(normalizePluginSpecMatch({ spec: "@magpie-community/magpie-quota-proxy@latest" }), true);
+    assert.equal(normalizePluginSpecMatch({ spec: "@magpie-community/magpie-quota-proxy-fork" }), false);
+    assert.equal(normalizePluginSpecMatch({ spec: "@magpie-community/other-plugin" }), false);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mqp-dual-port-"));
+    try {
+      const pluginsPath = path.join(tmpDir, "plugins.json");
+      const cfgPath = path.join(tmpDir, "quota-proxy.json");
+
+      // Case 1: plugins.json has NO explicit options.port, quota-proxy.json has custom 4567,
+      // and host passes manifest default port 3479 -> custom 4567 MUST win.
+      fs.writeFileSync(
+        pluginsPath,
+        JSON.stringify({ plugins: [{ spec: "@scope/magpie-quota-proxy@latest" }] }),
+      );
+      fs.writeFileSync(cfgPath, JSON.stringify({ port: 4567 }));
+
+      const metaNoPort = readPluginPortFromMagpie({ configDir: tmpDir });
+      assert.deepEqual(metaNoPort, { found: true, hasExplicitPort: false, port: null });
+
+      const store1 = createConfigStore({ configDir: tmpDir, hostOptions: { port: 3479 } });
+      assert.equal(store1.get().port, 4567);
+
+      // Explicit CLI override (hostPortExplicit: true) still overrides saved port even if 3479
+      const storeCli = createConfigStore({
+        configDir: tmpDir,
+        hostOptions: { port: 3479 },
+        hostPortExplicit: true,
+      });
+      assert.equal(storeCli.get().port, 3479);
+
+      // syncPluginPortInMagpie updates scoped npm package entry
+      const scopedSync = syncPluginPortInMagpie({ configDir: tmpDir, port: 4568 });
+      assert.equal(scopedSync.status, "updated");
+      assert.equal(scopedSync.updated, true);
+
+      // Case 2: plugins.json explicitly sets options.port -> overrides stale quota-proxy.json
+      // and syncPersistedPort writes it back atomically to keep both files aligned.
+      const metaExplicit = readPluginPortFromMagpie({ configDir: tmpDir });
+      assert.deepEqual(metaExplicit, { found: true, hasExplicitPort: true, port: 4568 });
+
+      const store2 = createConfigStore({ configDir: tmpDir, hostOptions: { port: 4568 } });
+      assert.equal(store2.get().port, 4568);
+      const persistRes = store2.syncPersistedPort(4568);
+      assert.equal(persistRes.updated, true);
+      assert.equal(JSON.parse(fs.readFileSync(cfgPath, "utf8")).port, 4568);
+      // Second call is a no-op
+      assert.equal(store2.syncPersistedPort(4568).updated, false);
+
+      // Case 3: plugins.json explicitly sets 3479 while quota-proxy.json has 4568 -> explicit 3479 wins
+      fs.writeFileSync(
+        pluginsPath,
+        JSON.stringify({ plugins: [{ spec: "@scope/magpie-quota-proxy", options: { port: 3479 } }] }),
+      );
+      const store3 = createConfigStore({ configDir: tmpDir, hostOptions: { port: 3479 } });
+      assert.equal(store3.get().port, 3479);
+      store3.syncPersistedPort(3479);
+      assert.equal(JSON.parse(fs.readFileSync(cfgPath, "utf8")).port, 3479);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps boot.js recovery non-destructive without prefilled incremented ports and surfaces portSyncWarn in Control UI", async () => {
+    const bootSrc = fs.readFileSync(new URL("../page/boot.js", import.meta.url), "utf8");
+    // Must never auto-prefill 13479 or p + 1 into the manual port input
+    assert.equal(bootSrc.includes("13479"), false);
+    assert.equal(bootSrc.includes("p + 1"), false);
+    assert.ok(bootSrc.includes('input.value = ""'));
+    assert.ok(bootSrc.includes("boot-port-details"));
+    assert.ok(bootSrc.includes("setInterval"));
+    assert.ok(bootSrc.includes("manualPortPanel.open"));
+    assert.ok(bootSrc.includes("retryBtn.onclick = () => {\n        if (switching) return;"));
+
+    // Control UI must not post unsupported port-changed event and must warn when magpieSync fails
+    const html = renderUiHtml({ uiToken: "sync-warn-tok" });
+    assert.equal(html.includes('"port-changed"'), false);
+    assert.ok(html.includes("portSyncWarn"));
+
+    const scriptMatch = html.match(/<script>\n([\s\S]*?)\n<\/script>/);
+    assert.ok(scriptMatch);
+    const elements = new Map();
+    const makeEl = () => {
+      const listeners = new Map();
+      return {
+        textContent: "",
+        innerHTML: "",
+        value: "",
+        checked: false,
+        disabled: false,
+        hidden: false,
+        open: false,
+        className: "",
+        dataset: {},
+        style: { setProperty() {} },
+        classList: { toggle() {}, remove() {}, add() {} },
+        addEventListener(ev, fn) {
+          const arr = listeners.get(ev) || [];
+          arr.push(fn);
+          listeners.set(ev, arr);
+        },
+        emit(ev) {
+          for (const fn of listeners.get(ev) || []) fn({ stopPropagation() {}, preventDefault() {} });
+        },
+        querySelectorAll() {
+          return [];
+        },
+      };
+    };
+    const getEl = (id) => {
+      if (!elements.has(id)) elements.set(id, makeEl());
+      return elements.get(id);
+    };
+    const sandbox = {
+      URL,
+      URLSearchParams,
+      Set,
+      Map,
+      Promise,
+      Date,
+      Math,
+      Number,
+      String,
+      Boolean,
+      Array,
+      Object,
+      JSON,
+      RegExp,
+      Error,
+      setTimeout: () => 1,
+      clearTimeout() {},
+      matchMedia: () => ({ matches: false }),
+      navigator: { language: "en" },
+      location: {
+        href: "http://127.0.0.1:3479/",
+        hostname: "127.0.0.1",
+        port: "3479",
+        protocol: "http:",
+        origin: "http://127.0.0.1:3479",
+        search: "",
+        replace() {},
+        reload() {},
+      },
+      parent: { postMessage() {} },
+      window: null,
+      document: {
+        documentElement: { lang: "en", dataset: {}, style: { setProperty() {} } },
+        title: "",
+        getElementById: getEl,
+        querySelectorAll: () => [],
+      },
+      fetch: async (url) => {
+        if (url.startsWith("api/status")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              port: 3479,
+              proxyUrl: "http://127.0.0.1:3479",
+              pacUrl: "http://127.0.0.1:3479/proxy.pac",
+              lang: "en",
+              autoLang: "en",
+              config: {
+                port: 3479,
+                enabledProviders: { claude: false, codex: false, gemini: false, antigravity: false, grok: false },
+                selectedAccounts: [],
+                excludedAccounts: [],
+                language: "en",
+              },
+              providers: {},
+              activity: [],
+              stats: {},
+            }),
+          };
+        }
+        if (url === "api/port") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              changed: true,
+              port: 4567,
+              magpiePluginsUpdated: false,
+              magpieSync: { status: "error", updated: false, reason: "EACCES" },
+            }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    };
+    sandbox.window = sandbox;
+    sandbox.window.addEventListener = () => {};
+    vm.runInNewContext(scriptMatch[1], sandbox);
+    await new Promise((r) => setTimeout(r, 15));
+
+    getEl("portInput").value = "4567";
+    getEl("switchPortBtn").emit("click");
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.ok(getEl("saveToast").className.includes("warn"));
+    assert.ok(getEl("saveToast").textContent.includes("4567"));
+    assert.ok(getEl("saveToast").textContent.includes("failed to sync"));
   });
 });

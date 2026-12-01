@@ -2703,4 +2703,629 @@ describe("Real local TLS proxy E2E suite", () => {
       await closeServer(dummyUpstreamProxy);
     }
   });
+
+  it("retries persistently past bounded timeout when port is held by a slow-draining holder and binds once released", async () => {
+    const dir = path.join(tmpDir, "persistent-retry");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "quota-proxy.json"), JSON.stringify({ port: 3479 }));
+
+    // Hold a free port with a plain TCP server (simulating a legacy instance without handoff support)
+    const blocker = net.createServer();
+    const busyPort = await listenServer(blocker);
+
+    // 1. Bounded mode fails once maxBindAttempts expires
+    const bounded = await startServer({
+      configDir: dir,
+      hostOptions: { port: busyPort, magpieUrl: `http://127.0.0.1:${mockMagpiePort}` },
+      hostPortExplicit: true,
+      maxBindAttempts: 2,
+      fastRetryDelayMs: 15,
+      slowRetryDelayMs: 15,
+      fastRetryWindowMs: 20,
+    });
+    assert.equal(bounded.listening, false);
+    await assert.rejects(() => bounded.ready, /remained busy/);
+    await bounded.close();
+
+    // 2. Persistent mode keeps waiting across fast & slow backoff windows and binds once blocker exits
+    const statusEvents = [];
+    const persistent = await startServer({
+      configDir: dir,
+      hostOptions: { port: busyPort, magpieUrl: `http://127.0.0.1:${mockMagpiePort}` },
+      hostPortExplicit: true,
+      maxBindAttempts: Infinity,
+      fastRetryDelayMs: 20,
+      slowRetryDelayMs: 35,
+      fastRetryWindowMs: 50,
+      busyLogIntervalMs: 80,
+      onBindStatus: (ev) => statusEvents.push(ev),
+    });
+    try {
+      assert.equal(persistent.listening, false);
+      // Hold port well past fastRetryWindowMs (50ms) so slow backoff ticks run
+      await new Promise((r) => setTimeout(r, 140));
+      assert.equal(persistent.listening, false);
+      assert.ok(statusEvents.length >= 1);
+
+      // Release blocker -> persistent instance must bind the original port automatically
+      await closeServer(blocker);
+      const boundPort = await persistent.ready;
+      assert.equal(boundPort, busyPort);
+      assert.equal(persistent.listening, true);
+
+      const health = await localHttpRequest({
+        port: busyPort,
+        reqPath: "/health",
+        headers: { Host: `127.0.0.1:${busyPort}` },
+      });
+      assert.equal(health.statusCode, 200);
+      assert.equal(JSON.parse(health.body).port, busyPort);
+
+      // Disk quota-proxy.json synced to the bound port
+      const savedDisk = JSON.parse(fs.readFileSync(path.join(dir, "quota-proxy.json"), "utf8"));
+      assert.equal(savedDisk.port, busyPort);
+    } finally {
+      await closeServer(blocker);
+      await persistent.close();
+    }
+  });
+
+  it("performs authenticated graceful listener handoff in <1s while preserving active CONNECT tunnels", async () => {
+    const dir = path.join(tmpDir, "handoff-e2e");
+    fs.mkdirSync(dir, { recursive: true });
+
+    // Start a raw echo server as the CONNECT tunnel target
+    const echoSockets = new Set();
+    const echoServer = net.createServer((sock) => {
+      echoSockets.add(sock);
+      sock.on("close", () => echoSockets.delete(sock));
+      sock.pipe(sock);
+    });
+    const echoPort = await listenServer(echoServer);
+
+    // Reserve a free port for the proxy instances
+    const probe = net.createServer();
+    const sharedPort = await listenServer(probe);
+    await closeServer(probe);
+
+    const instA = await startServer({
+      configDir: dir,
+      hostOptions: { port: sharedPort, magpieUrl: `http://127.0.0.1:${mockMagpiePort}` },
+      hostPortExplicit: true,
+      upstreamResolver: () => ({ host: "127.0.0.1", port: echoPort, allowLoopback: true }),
+    });
+
+    const instanceFile = path.join(dir, "quota-proxy.instance.json");
+    let instB = null;
+    let tunnelSocket = null;
+
+    // Verify direct loopback handoff ignores broken HTTP_PROXY / ALL_PROXY env vars
+    const prevHttpProxy = process.env.HTTP_PROXY;
+    const prevAllProxy = process.env.ALL_PROXY;
+    try {
+      assert.equal(instA.listening, true);
+      assert.equal(instA.port, sharedPort);
+      assert.equal(fs.existsSync(instanceFile), true);
+      const modeA = fs.statSync(instanceFile).mode & 0o777;
+      assert.equal(modeA, 0o600);
+      const metaA = JSON.parse(fs.readFileSync(instanceFile, "utf8"));
+      assert.equal(metaA.instanceId, instA.instanceId);
+      assert.equal(metaA.port, sharedPort);
+
+      // Open a live CONNECT tunnel through Instance A and exchange data BEFORE handoff
+      const conn = await openProxyConnect(sharedPort, "echo.example:443");
+      assert.equal(conn.statusCode, 200);
+      tunnelSocket = conn.socket;
+
+      const sendAndRecv = (sock, text) =>
+        new Promise((resolve, reject) => {
+          const onData = (chunk) => {
+            sock.removeListener("error", onErr);
+            resolve(chunk.toString("utf8"));
+          };
+          const onErr = (err) => {
+            sock.removeListener("data", onData);
+            reject(err);
+          };
+          sock.once("data", onData);
+          sock.once("error", onErr);
+          sock.write(text);
+        });
+
+      const beforeEcho = await sendAndRecv(tunnelSocket, "ping-before-handoff");
+      assert.equal(beforeEcho, "ping-before-handoff");
+
+      // Start Instance B with the same configDir and port (simulating Magpie rolling update)
+      process.env.HTTP_PROXY = "http://127.0.0.1:1";
+      process.env.ALL_PROXY = "http://127.0.0.1:1";
+      const t0 = Date.now();
+      instB = await startServer({
+        configDir: dir,
+        hostOptions: { port: sharedPort, magpieUrl: `http://127.0.0.1:${mockMagpiePort}` },
+        hostPortExplicit: true,
+        maxBindAttempts: Infinity,
+      });
+      const boundB = await instB.ready;
+      const elapsedMs = Date.now() - t0;
+
+      assert.equal(boundB, sharedPort);
+      assert.equal(instB.listening, true);
+      assert.ok(elapsedMs < 1000, `expected <1s handoff, took ${elapsedMs}ms`);
+
+      // Instance file now belongs to Instance B
+      const metaB = JSON.parse(fs.readFileSync(instanceFile, "utf8"));
+      assert.equal(metaB.instanceId, instB.instanceId);
+      assert.equal(metaB.port, sharedPort);
+
+      // New HTTP requests on sharedPort are served cleanly by Instance B
+      const healthB = await localHttpRequest({
+        port: sharedPort,
+        reqPath: "/health",
+        headers: { Host: `127.0.0.1:${sharedPort}` },
+      });
+      assert.equal(healthB.statusCode, 200);
+      assert.equal(JSON.parse(healthB.body).port, sharedPort);
+
+      // Existing CONNECT tunnel established via Instance A MUST stay alive and carry traffic
+      const afterEcho = await sendAndRecv(tunnelSocket, "ping-after-handoff");
+      assert.equal(afterEcho, "ping-after-handoff");
+
+      // Closing old Instance A must NOT delete Instance B's instance file
+      tunnelSocket.destroy();
+      tunnelSocket = null;
+      await instA.close();
+      assert.equal(fs.existsSync(instanceFile), true);
+      assert.equal(JSON.parse(fs.readFileSync(instanceFile, "utf8")).instanceId, instB.instanceId);
+
+      // Closing Instance B deletes its own instance file
+      await instB.close();
+      instB = null;
+      assert.equal(fs.existsSync(instanceFile), false);
+    } finally {
+      if (prevHttpProxy === undefined) delete process.env.HTTP_PROXY;
+      else process.env.HTTP_PROXY = prevHttpProxy;
+      if (prevAllProxy === undefined) delete process.env.ALL_PROXY;
+      else process.env.ALL_PROXY = prevAllProxy;
+      if (tunnelSocket && !tunnelSocket.destroyed) tunnelSocket.destroy();
+      await instA.close();
+      if (instB) await instB.close();
+      await closeServer(echoServer, echoSockets);
+    }
+  });
+
+  it("enforces strict auth and origin checks on /_internal/handoff without stopping the server", async () => {
+    const dir = path.join(tmpDir, "handoff-auth");
+    fs.mkdirSync(dir, { recursive: true });
+    const inst = await startServer({
+      configDir: dir,
+      portOverride: 0,
+      hostOptions: { magpieUrl: `http://127.0.0.1:${mockMagpiePort}` },
+    });
+    try {
+      const p = inst.port;
+      const body = JSON.stringify({ instanceId: "other-instance", pid: 99999 });
+
+      // 1. Missing token -> 403
+      const rMissing = await localHttpRequest({
+        port: p,
+        method: "POST",
+        reqPath: "/_internal/handoff",
+        headers: { Host: `127.0.0.1:${p}`, "Content-Type": "application/json" },
+        body,
+      });
+      assert.equal(rMissing.statusCode, 403);
+
+      // 2. Wrong token (different length and same length) -> 403
+      for (const badTok of ["short", "x".repeat(inst.handoffToken.length)]) {
+        const rBad = await localHttpRequest({
+          port: p,
+          method: "POST",
+          reqPath: "/_internal/handoff",
+          headers: {
+            Host: `127.0.0.1:${p}`,
+            "Content-Type": "application/json",
+            "X-Handoff-Token": badTok,
+          },
+          body,
+        });
+        assert.equal(rBad.statusCode, 403);
+      }
+
+      // 3. Valid token with Origin header -> 403
+      const rOrigin = await localHttpRequest({
+        port: p,
+        method: "POST",
+        reqPath: "/_internal/handoff",
+        headers: {
+          Host: `127.0.0.1:${p}`,
+          "Content-Type": "application/json",
+          "X-Handoff-Token": inst.handoffToken,
+          Origin: `http://127.0.0.1:${p}`,
+        },
+        body,
+      });
+      assert.equal(rOrigin.statusCode, 403);
+
+      // 4. Valid token with Sec-Fetch-Site header -> 403
+      const rFetchSite = await localHttpRequest({
+        port: p,
+        method: "POST",
+        reqPath: "/_internal/handoff",
+        headers: {
+          Host: `127.0.0.1:${p}`,
+          "Content-Type": "application/json",
+          "X-Handoff-Token": inst.handoffToken,
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body,
+      });
+      assert.equal(rFetchSite.statusCode, 403);
+
+      // 5. Spoofed Host headers (including prefix lookalike) -> 403
+      for (const badHost of ["evil.example", `127.0.0.1.evil.com:${p}`]) {
+        const rHost = await localHttpRequest({
+          port: p,
+          method: "POST",
+          reqPath: "/_internal/handoff",
+          headers: {
+            Host: badHost,
+            "Content-Type": "application/json",
+            "X-Handoff-Token": inst.handoffToken,
+          },
+          body,
+        });
+        assert.equal(rHost.statusCode, 403, `expected 403 for Host: ${badHost}`);
+      }
+
+      // 6. CORS preflight request header -> 403
+      const rAcrm = await localHttpRequest({
+        port: p,
+        method: "POST",
+        reqPath: "/_internal/handoff",
+        headers: {
+          Host: `127.0.0.1:${p}`,
+          "Content-Type": "application/json",
+          "X-Handoff-Token": inst.handoffToken,
+          "Access-Control-Request-Method": "POST",
+        },
+        body,
+      });
+      assert.equal(rAcrm.statusCode, 403);
+
+      // 7. Non-POST method -> 405
+      const rGet = await localHttpRequest({
+        port: p,
+        method: "GET",
+        reqPath: "/_internal/handoff",
+        headers: {
+          Host: `127.0.0.1:${p}`,
+          "X-Handoff-Token": inst.handoffToken,
+        },
+      });
+      assert.equal(rGet.statusCode, 405);
+
+      // Server MUST still be listening and healthy
+      assert.equal(inst.listening, true);
+      const health = await localHttpRequest({
+        port: p,
+        reqPath: "/health",
+        headers: { Host: `127.0.0.1:${p}` },
+      });
+      assert.equal(health.statusCode, 200);
+    } finally {
+      await inst.close();
+    }
+  });
+
+  it("cancels persistent EADDRINUSE retry timers immediately on close() without hanging", async () => {
+    const dir = path.join(tmpDir, "cancel-retry");
+    fs.mkdirSync(dir, { recursive: true });
+    const blocker = net.createServer();
+    const busyPort = await listenServer(blocker);
+    try {
+      const inst = await startServer({
+        configDir: dir,
+        hostOptions: { port: busyPort, magpieUrl: `http://127.0.0.1:${mockMagpiePort}` },
+        hostPortExplicit: true,
+        maxBindAttempts: Infinity,
+        fastRetryDelayMs: 5000,
+        slowRetryDelayMs: 5000,
+      });
+      assert.equal(inst.listening, false);
+
+      const t0 = Date.now();
+      await inst.close();
+      const readyRes = await inst.ready;
+      const elapsedMs = Date.now() - t0;
+
+      assert.equal(readyRes, null);
+      assert.ok(elapsedMs < 300, `expected immediate retry cancellation, took ${elapsedMs}ms`);
+    } finally {
+      await closeServer(blocker);
+    }
+  });
+
+  it("falls back to persistent retry on corrupt instance metadata and non-cooperative port holders", async () => {
+    const scenarios = [
+      {
+        name: "corrupt-token-crlf",
+        token: "valid-prefix-123456\r\nX-Injected: bad",
+        makeHolder: () => {
+          const sockets = new Set();
+          const srv = net.createServer((s) => {
+            sockets.add(s);
+            s.on("close", () => sockets.delete(s));
+          });
+          return { srv, sockets, getHits: () => 0 };
+        },
+      },
+      {
+        name: "hanging-tcp",
+        token: "0123456789abcdef0123456789abcdef",
+        makeHolder: () => {
+          const sockets = new Set();
+          const srv = net.createServer((s) => {
+            sockets.add(s);
+            s.on("close", () => sockets.delete(s));
+          });
+          return { srv, sockets, getHits: () => 0 };
+        },
+      },
+      {
+        name: "immediate-reset",
+        token: "0123456789abcdef0123456789abcdef",
+        makeHolder: () => {
+          const sockets = new Set();
+          const srv = net.createServer((s) => {
+            sockets.add(s);
+            s.on("close", () => sockets.delete(s));
+            s.destroy();
+          });
+          return { srv, sockets, getHits: () => 0 };
+        },
+      },
+      {
+        name: "non-http-garbage",
+        token: "0123456789abcdef0123456789abcdef",
+        makeHolder: () => {
+          const sockets = new Set();
+          const srv = net.createServer((s) => {
+            sockets.add(s);
+            s.on("close", () => sockets.delete(s));
+            s.write(Buffer.from([0x00, 0xff, 0xfe, 0x01, 0x42, 0x0d, 0x0a]));
+            s.end();
+          });
+          return { srv, sockets, getHits: () => 0 };
+        },
+      },
+      {
+        name: "legacy-http-404",
+        token: "0123456789abcdef0123456789abcdef",
+        makeHolder: () => {
+          let hits = 0;
+          const sockets = new Set();
+          const srv = http.createServer((req, res) => {
+            hits += 1;
+            res.writeHead(404, { "Content-Type": "application/json", Connection: "close" });
+            res.end(JSON.stringify({ error: "Not Found" }));
+          });
+          srv.on("connection", (s) => {
+            sockets.add(s);
+            s.on("close", () => sockets.delete(s));
+          });
+          return { srv, sockets, getHits: () => hits };
+        },
+      },
+    ];
+
+    for (const sc of scenarios) {
+      const dir = path.join(tmpDir, `fallback-${sc.name}`);
+      fs.mkdirSync(dir, { recursive: true });
+      const holder = sc.makeHolder();
+      const port = await listenServer(holder.srv);
+      fs.writeFileSync(
+        path.join(dir, "quota-proxy.instance.json"),
+        JSON.stringify({
+          instanceId: `stale-${sc.name}`,
+          pid: 999999,
+          port,
+          handoffToken: sc.token,
+          startedAt: Date.now() - 10_000,
+        }),
+      );
+
+      let inst = null;
+      try {
+        inst = await startServer({
+          configDir: dir,
+          hostOptions: { port, magpieUrl: `http://127.0.0.1:${mockMagpiePort}` },
+          hostPortExplicit: true,
+          maxBindAttempts: Infinity,
+          fastRetryDelayMs: 20,
+          slowRetryDelayMs: 30,
+          fastRetryWindowMs: 40,
+          handoffTimeoutMs: 60,
+        });
+        assert.equal(inst.listening, false, `${sc.name}: should start waiting`);
+
+        await new Promise((r) => setTimeout(r, 110));
+        if (sc.name === "legacy-http-404") {
+          assert.equal(holder.getHits(), 1, "unrelated HTTP 404 holder must only be probed once");
+        }
+
+        await closeServer(holder.srv, holder.sockets);
+        const bound = await inst.ready;
+        assert.equal(bound, port, `${sc.name}: expected bind after holder released`);
+        assert.equal(inst.listening, true);
+
+        const health = await localHttpRequest({
+          port,
+          reqPath: "/health",
+          headers: { Host: `127.0.0.1:${port}` },
+        });
+        assert.equal(health.statusCode, 200);
+      } finally {
+        await closeServer(holder.srv, holder.sockets);
+        if (inst) await inst.close();
+      }
+    }
+  });
+
+  it("aborts in-flight hanging handoff immediately on close() and releaseListener() without leaking listener or instance file", async () => {
+    for (const mode of ["close", "releaseListener"]) {
+      const dir = path.join(tmpDir, `abort-handoff-${mode}`);
+      fs.mkdirSync(dir, { recursive: true });
+      const sockets = new Set();
+      let onProbeConnected;
+      const probeConnected = new Promise((r) => {
+        onProbeConnected = r;
+      });
+      const silentHolder = net.createServer((s) => {
+        sockets.add(s);
+        s.on("close", () => sockets.delete(s));
+        onProbeConnected();
+      });
+      const port = await listenServer(silentHolder);
+      const staleFile = path.join(dir, "quota-proxy.instance.json");
+      fs.writeFileSync(
+        staleFile,
+        JSON.stringify({
+          instanceId: `stale-holder-${mode}`,
+          pid: 999998,
+          port,
+          handoffToken: "abcdef0123456789abcdef0123456789",
+          startedAt: Date.now() - 5000,
+        }),
+      );
+
+      let inst = null;
+      try {
+        inst = await startServer({
+          configDir: dir,
+          hostOptions: { port, magpieUrl: `http://127.0.0.1:${mockMagpiePort}` },
+          hostPortExplicit: true,
+          maxBindAttempts: Infinity,
+          fastRetryDelayMs: 5000,
+          slowRetryDelayMs: 5000,
+          handoffTimeoutMs: 5000,
+        });
+        await probeConnected;
+
+        const t0 = Date.now();
+        if (mode === "close") {
+          await inst.close();
+        } else {
+          inst.releaseListener();
+        }
+        const readyVal = await inst.ready;
+        const elapsedMs = Date.now() - t0;
+
+        assert.equal(readyVal, null);
+        assert.equal(inst.listening, false);
+        assert.ok(elapsedMs < 350, `${mode}: expected immediate abort, took ${elapsedMs}ms`);
+
+        // Stale file must NOT have been overwritten with this cancelled instance's ID
+        const onDisk = JSON.parse(fs.readFileSync(staleFile, "utf8"));
+        assert.equal(onDisk.instanceId, `stale-holder-${mode}`);
+
+        // Once silent holder closes, the port must remain free (no leaked listener)
+        await closeServer(silentHolder, sockets);
+        const verifyFree = net.createServer();
+        await new Promise((resolve, reject) => {
+          verifyFree.once("error", reject);
+          verifyFree.listen(port, "127.0.0.1", () => verifyFree.close(resolve));
+        });
+      } finally {
+        await closeServer(silentHolder, sockets);
+        if (inst) await inst.close();
+      }
+    }
+  });
+
+  it("prevents concurrent POST /api/port rebind from resurrecting listener after close() or releaseListener()", async () => {
+    for (const mode of ["close", "releaseListener"]) {
+      const dir = path.join(tmpDir, `rebind-shutdown-race-${mode}`);
+      fs.mkdirSync(dir, { recursive: true });
+      const inst = await startServer({
+        configDir: dir,
+        portOverride: 0,
+        hostOptions: { magpieUrl: `http://127.0.0.1:${mockMagpiePort}` },
+      });
+      const probe = net.createServer();
+      const targetPort = await listenServer(probe);
+      await closeServer(probe);
+
+      const instanceFile = path.join(dir, "quota-proxy.instance.json");
+      try {
+        const oldPort = inst.port;
+        if (mode === "releaseListener") {
+          // Keep an existing keep-alive socket open while releasing the listener, then send POST /api/port on it
+          const sock = net.connect(oldPort, "127.0.0.1");
+          await new Promise((resolve, reject) => {
+            sock.once("connect", resolve);
+            sock.once("error", reject);
+          });
+          // Send an initial GET /health so the socket is active on the server before releaseListener()
+          const payload = JSON.stringify({ port: targetPort });
+          const responsePromise = new Promise((resolve) => {
+            let buf = "";
+            sock.on("data", (c) => {
+              buf += c.toString("utf8");
+              if (buf.includes("\r\n\r\n")) resolve(buf);
+            });
+            sock.on("close", () => resolve(buf));
+            sock.on("error", () => resolve(buf));
+          });
+          inst.releaseListener();
+          sock.write(
+            [
+              "POST /api/port HTTP/1.1",
+              `Host: 127.0.0.1:${oldPort}`,
+              "Content-Type: application/json",
+              `X-UI-Token: ${inst.uiToken}`,
+              `Content-Length: ${Buffer.byteLength(payload)}`,
+              "Connection: close",
+              "",
+              payload,
+            ].join("\r\n"),
+          );
+          const rawRes = await responsePromise;
+          sock.destroy();
+          if (rawRes) {
+            assert.ok(rawRes.includes("503"), `expected 503 after releaseListener, got: ${rawRes}`);
+          }
+        } else {
+          const rebindPromise = localHttpRequest({
+            port: oldPort,
+            method: "POST",
+            reqPath: "/api/port",
+            headers: {
+              Host: `127.0.0.1:${oldPort}`,
+              "Content-Type": "application/json",
+              "X-UI-Token": inst.uiToken,
+            },
+            body: JSON.stringify({ port: targetPort }),
+          }).catch((err) => ({ error: err }));
+
+          await inst.close();
+          const res = await rebindPromise;
+          if (res && !res.error) {
+            assert.equal(res.statusCode, 503);
+          }
+        }
+
+        assert.equal(inst.listening, false);
+        assert.equal(fs.existsSync(instanceFile), false);
+
+        // Target port MUST be free (no resurrected listener left behind)
+        const checkFree = net.createServer();
+        await new Promise((resolve, reject) => {
+          checkFree.once("error", reject);
+          checkFree.listen(targetPort, "127.0.0.1", () => checkFree.close(resolve));
+        });
+      } finally {
+        await inst.close();
+      }
+    }
+  });
 });

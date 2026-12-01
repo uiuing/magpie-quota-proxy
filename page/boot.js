@@ -80,7 +80,19 @@
     return u.toString();
   };
 
-  function armTimeout(p) {
+  const AUTO_RETRY_INTERVAL_MS = 2500;
+  const FALLBACK_SHOW_MS = 5000;
+
+  function armRecovery(p, targetUrl) {
+    let manualPortPanel = null;
+    let switching = false;
+
+    const retryTimer = setInterval(() => {
+      if (switching) return;
+      if (manualPortPanel && manualPortPanel.open) return;
+      location.replace(targetUrl);
+    }, AUTO_RETRY_INTERVAL_MS);
+
     setTimeout(() => {
       const said = document.getElementById("said");
       if (!said || document.getElementById("boot-fallback")) return;
@@ -89,56 +101,85 @@
       box.id = "boot-fallback";
 
       const msg = document.createElement("p");
-      msg.textContent = say.unreachable.replace("{p}", String(p));
+      msg.textContent = say.waiting.replace("{p}", String(p));
       box.appendChild(msg);
 
-      const controls = document.createElement("div");
-      controls.style.cssText =
+      const actions = document.createElement("div");
+      actions.style.cssText =
         "display:flex;gap:8px;justify-content:center;align-items:center;margin-top:10px;flex-wrap:wrap;";
 
       const retryBtn = document.createElement("button");
       retryBtn.type = "button";
       retryBtn.textContent = say.retry;
-      retryBtn.onclick = () => location.reload();
-      controls.appendChild(retryBtn);
+      retryBtn.onclick = () => {
+        if (switching) return;
+        location.replace(targetUrl);
+      };
+      actions.appendChild(retryBtn);
+      box.appendChild(actions);
 
       if (window.magpie?.options?.set) {
+        const details = document.createElement("details");
+        details.id = "boot-port-details";
+        details.style.cssText = "margin-top:14px;text-align:center;";
+        manualPortPanel = details;
+
+        const summary = document.createElement("summary");
+        summary.textContent = say.portSwitchSummary;
+        summary.style.cssText = "cursor:pointer;font-size:12px;opacity:.85;";
+        details.appendChild(summary);
+
+        const warn = document.createElement("p");
+        warn.textContent = say.portSwitchWarn;
+        warn.style.cssText = "font-size:12px;opacity:.8;margin:8px 0;";
+        details.appendChild(warn);
+
+        const controls = document.createElement("div");
+        controls.style.cssText =
+          "display:flex;gap:8px;justify-content:center;align-items:center;margin-top:8px;flex-wrap:wrap;";
+
         const input = document.createElement("input");
+        input.id = "boot-port-input";
         input.type = "number";
         input.min = "1";
         input.max = "65535";
-        input.value = String(p === DEFAULT_PORT ? 13479 : p + 1);
-        input.style.cssText = "width:96px;padding:4px 8px;border-radius:6px;";
+        input.value = "";
+        input.placeholder = say.portPh;
+        input.style.cssText = "width:112px;padding:4px 8px;border-radius:6px;";
 
         const switchBtn = document.createElement("button");
         switchBtn.type = "button";
         switchBtn.textContent = say.switchPort;
-        let busy = false;
         switchBtn.onclick = async () => {
-          if (busy) return;
-          const nextPort = Number(input.value);
-          if (!Number.isInteger(nextPort) || nextPort < 1 || nextPort > 65535) {
+          if (switching) return;
+          const raw = String(input.value || "").trim();
+          const nextPort = Number(raw);
+          if (!raw || !Number.isInteger(nextPort) || nextPort < 1 || nextPort > 65535) {
             msg.textContent = say.badPort;
             return;
           }
-          busy = true;
+          switching = true;
           switchBtn.disabled = true;
+          retryBtn.disabled = true;
           msg.textContent = say.switching.replace("{p}", String(nextPort));
           try {
             await window.magpie.options.set({ ...savedOptions, port: nextPort });
+            clearInterval(retryTimer);
             setTimeout(() => location.reload(), 1200);
           } catch (err) {
             msg.textContent = say.switchFail + String(err?.message || err);
-            busy = false;
+            switching = false;
             switchBtn.disabled = false;
+            retryBtn.disabled = false;
           }
         };
         controls.append(input, switchBtn);
+        details.appendChild(controls);
+        box.appendChild(details);
       }
 
-      box.appendChild(controls);
       said.appendChild(box);
-    }, 5000);
+    }, FALLBACK_SHOW_MS);
   }
 
   if (service) {
@@ -151,7 +192,7 @@
       }
       targetService = applyParams(u);
     } catch { /* fallback */ }
-    armTimeout(port);
+    armRecovery(port, targetService);
     location.replace(targetService);
     return;
   }
@@ -161,7 +202,7 @@
     showRemote(port, target, say);
     return;
   }
-  armTimeout(port);
+  armRecovery(port, target);
   location.replace(target);
 })();
 
@@ -172,9 +213,12 @@ function words(raw) {
     return {
       title: "额度代理",
       connecting: "正在连接本地额度代理…",
-      unreachable: "连不上本地服务（127.0.0.1:{p}）：插件可能没开，或端口被占用。",
-      retry: "重试",
-      switchPort: "换端口重试",
+      waiting: "正在等待本地服务（127.0.0.1:{p}）恢复… 若刚更新或重启 Magpie，正等待旧实例释放端口，页面会自动重连。",
+      retry: "立即重试",
+      portSwitchSummary: "确认端口被其他软件占用？手动更换端口",
+      portSwitchWarn: "注意：更换端口后，Orca 等已配置该代理地址的客户端也需要同步修改。",
+      portPh: "输入新端口",
+      switchPort: "切换端口",
       badPort: "端口需为 1–65535。",
       switching: "正在切换到端口 {p}…",
       switchFail: "切换失败：",
@@ -187,9 +231,12 @@ function words(raw) {
     return {
       title: "額度代理",
       connecting: "正在連線本機額度代理…",
-      unreachable: "連不上本機服務（127.0.0.1:{p}）：外掛可能沒開，或連接埠被占用。",
-      retry: "重試",
-      switchPort: "換連接埠重試",
+      waiting: "正在等待本機服務（127.0.0.1:{p}）恢復… 若剛更新或重啟 Magpie，正等待舊執行個體釋放連接埠，頁面會自動重連。",
+      retry: "立即重試",
+      portSwitchSummary: "確認連接埠被其他軟體占用？手動更換連接埠",
+      portSwitchWarn: "注意：更換連接埠後，Orca 等已設定該代理位址的用戶端也需要同步修改。",
+      portPh: "輸入新連接埠",
+      switchPort: "切換連接埠",
       badPort: "連接埠需為 1–65535。",
       switching: "正在切換到連接埠 {p}…",
       switchFail: "切換失敗：",
@@ -201,10 +248,14 @@ function words(raw) {
   return {
     title: "Quota Proxy",
     connecting: "Connecting to local Quota Proxy…",
-    unreachable:
-      "Can't reach the local service (127.0.0.1:{p}): the plugin may be off or the port is busy.",
-    retry: "Retry",
-    switchPort: "Switch port and retry",
+    waiting:
+      "Waiting for local service (127.0.0.1:{p}) to come online… After a Magpie update or restart, this page retries automatically once the previous instance releases the port.",
+    retry: "Retry now",
+    portSwitchSummary: "Port occupied by another app? Change port manually",
+    portSwitchWarn:
+      "Note: changing the port requires updating the proxy address in Orca and any other configured clients.",
+    portPh: "New port",
+    switchPort: "Switch port",
     badPort: "Port must be 1–65535.",
     switching: "Switching to port {p}…",
     switchFail: "Switch failed: ",
